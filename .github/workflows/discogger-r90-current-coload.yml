@@ -1,0 +1,208 @@
+name: Discogger R90 current three-component original foobar co-load (secret-free)
+# One bounded projection of frozen Metadata Isolation R4 original test workflow.
+# Only public source, no credentials, no binary transfer. No protected workflow dispatch.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/discogger-r90-current-coload.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: discogger-r90-current-coload-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native-coload:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/discogger-r90-current-coload'
+    runs-on: windows-2022
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [Win32, x64]
+    steps:
+      - name: Exact frozen Metadata Isolation R4 checkout
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foo_metadata_isolation-public
+          ref: f8bd97f7bf21e456e05cf87ca091ceba9158e36d
+          persist-credentials: false
+      - name: Verify exact Isolation product source
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: f8bd97f7bf21e456e05cf87ca091ceba9158e36d
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+      - name: Pinned modified Discogger draft checkout
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foo_discogger
+          ref: 117718ef138fcbe7391c0d4efa177aaa499b2fb9
+          path: external/discogger-draft
+          persist-credentials: false
+      - name: Pinned current Music Metadata Studio draft checkout
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/music-metadata-studio
+          ref: 565627459c8acb360014c646c3d3837d515af035
+          path: external/studio-draft
+          persist-credentials: false
+      - name: Exact reviewed SDK template for Metadata Isolation
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foobar2000_component_template
+          ref: 31a35947a7527826c2199491692802e3ce3d8bd7
+          path: external/sdk-template
+          persist-credentials: false
+      - name: Exact reviewed SDK template for Discogger
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foobar2000_component_template
+          ref: 31a35947a7527826c2199491692802e3ce3d8bd7
+          path: external/discogger-draft/external/sdk-template
+          persist-credentials: false
+      - name: Exact reviewed SDK template for Studio
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foobar2000_component_template
+          ref: 31a35947a7527826c2199491692802e3ce3d8bd7
+          path: external/studio-draft/external/sdk-template
+          persist-credentials: false
+      - name: Immutable pinned original foobar installer transport
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/dev-infrastructure-public
+          ref: 35369054c56f4c6ccb2f802944e9675852fd35ec
+          path: .ci_installer
+          persist-credentials: false
+      - name: Pinned shared Windows accessibility observer for real three-DLL native preview
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/dev-infrastructure-public
+          ref: 3482a2beb4d91c9875bc28b91bd43287bab47bc6
+          path: .ci_shared
+          persist-credentials: false
+      - name: Locate runner-installed Visual Studio MSBuild without third-party setup action
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if(-not (Test-Path -LiteralPath $vswhere)){throw 'VSWhere unavailable on Windows runner'}
+          $msbuild=@(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe')
+          if($msbuild.Count -ne 1 -or -not (Test-Path -LiteralPath $msbuild[0])){throw 'MSBuild v143 toolset unavailable'}
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $msbuild[0])
+          Write-Host 'PROTECTED_NATIVE_GUI_MSBUILD_FOUND=PASS'
+      - name: Verify external draft identity and no-public-binary gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $expected='117718ef138fcbe7391c0d4efa177aaa499b2fb9'
+          if((& git -C external/discogger-draft rev-parse HEAD).Trim() -cne $expected){throw 'Modified Discogger source SHA mismatch'}
+          $studioExpected='565627459c8acb360014c646c3d3837d515af035'
+          if((& git -C external/studio-draft rev-parse HEAD).Trim() -cne $studioExpected){throw 'Studio source SHA mismatch'}
+          & python scripts/verify-public-artifact-hold.py
+          if($LASTEXITCODE -ne 0){throw 'Source-only artifact hold failed'}
+          & python tests/verify_source_release_provenance.py
+          if($LASTEXITCODE -ne 0){throw 'Source provenance failed'}
+          if((& git -C external/discogger-draft rev-parse 'HEAD^{tree}').Trim() -cne 'beb4cfc7bbf0b1c7632f3056dda55d23bb02eb42'){throw 'Discogger source tree mismatch'}
+          if((& git -C external/studio-draft rev-parse 'HEAD^{tree}').Trim() -cne 'fade4ea03aaaf634aaeead87f41f3faa90cf30e0'){throw 'Studio source tree mismatch'}
+          $observerExpected='3482a2beb4d91c9875bc28b91bd43287bab47bc6'
+          if((& git -C .ci_shared rev-parse HEAD).Trim() -cne $observerExpected){throw 'Shared Windows accessibility observer SHA mismatch'}
+          # First run the untouched original contract with its historic pins.
+          & python tests/test_coload_source_pins.py
+          if($LASTEXITCODE -ne 0){throw 'Frozen original 3-DLL contract failed before adaptation'}
+          # Only the three runner-local test/control files may change, and only the two partner SHA literals.
+          @'
+          import pathlib, subprocess
+          old_d, new_d = "e67f9c97423e2f5a7736e91b3399ac531e05d844", "117718ef138fcbe7391c0d4efa177aaa499b2fb9"
+          old_s, new_s = "bcf5d456cdf86fae7d986849468d78f9edb5e995", "565627459c8acb360014c646c3d3837d515af035"
+          files = {
+              ".github/workflows/modified-discogger-coload.yml": ("3c1e2a833d02f7bf45154dca88609f2935786543", 3),
+              "tests/test_coload_source_pins.py": ("457cdb3185e72e8888cef74913782e137fff54d0", 1),
+              "tests/run_isolated_virtual_write.ps1": ("b2fc5994a68d26c206bc6eea3a17978b5ff7d064", 1),
+          }
+          def require(condition, message):
+              if not condition: raise RuntimeError(message)
+          require(subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()=="f8bd97f7bf21e456e05cf87ca091ceba9158e36d", "frozen source drift")
+          require(subprocess.check_output(["git","rev-parse","HEAD^{tree}"],text=True).strip()=="43ab60a52240c8a399635580120d488c6a1dcf50", "frozen tree drift")
+          subprocess.run(["git","diff","--exit-code","HEAD","--",*files],check=True)
+          for name,(blob,n) in files.items():
+              require(subprocess.check_output(["git","rev-parse","HEAD:"+name],text=True).strip()==blob, "original blob drift")
+              p=pathlib.Path(name)
+              raw=p.read_bytes()
+              require(raw.count(old_d.encode())==n and raw.count(old_s.encode())==n, "original pin count drift")
+              require(new_d.encode() not in raw and new_s.encode() not in raw, "unexpected new pin")
+              changed=raw.replace(old_d.encode(),new_d.encode()).replace(old_s.encode(),new_s.encode())
+              require(changed.replace(new_d.encode(),old_d.encode()).replace(new_s.encode(),old_s.encode())==raw, "non-pin delta")
+              p.write_bytes(changed)
+          actual=set(subprocess.check_output(["git","diff","--name-only","HEAD"],text=True).splitlines())
+          require(actual==set(files), "unexpected tracked source change")
+          print("COLOAD_FROZEN_ORIGINAL_BLOBS_AND_PIN_ONLY_TEST_PROJECTION=PASS")
+          '@ | python -
+          if($LASTEXITCODE -ne 0){throw 'Exact runner-local pin projection failed'}
+          & python tests/test_coload_source_pins.py
+          if($LASTEXITCODE -ne 0){throw 'Current 3-DLL immutable source/host contract failed'}
+          $tokens=$null
+          $parseErrors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path -LiteralPath 'tests/run_isolated_virtual_write.ps1').Path,
+            [ref]$tokens,[ref]$parseErrors)
+          if(@($parseErrors).Count -ne 0){throw 'Three-component native host test PowerShell syntax invalid'}
+          Write-Host 'MODIFIED_DISCOGGER_SOURCE_SHA=PASS_EXACT_PIN'
+          Write-Host 'MMS_SOURCE_SHA=PASS_EXACT_PIN'
+      - name: Verify read-only inventory guard on disposable positive and negative fixtures
+        shell: pwsh
+        run: ./tests/readonly_inventory_guard_tests.ps1
+      - name: Stage all verified Discogger dependencies and build actual DLL
+        shell: pwsh
+        working-directory: external/discogger-draft
+        run: |
+          $ErrorActionPreference='Stop'
+          ./scripts/probe-official-sdk.ps1
+          ./scripts/build-official-sdk-libs.ps1
+          ./scripts/diagnose-component-compile.ps1 -StageOnly
+          $env:GITHUB_SHA='117718ef138fcbe7391c0d4efa177aaa499b2fb9'
+          $env:CL='/DDISCOGGER_RUNNER_MEDIA_QA '+$env:CL
+          ./scripts/build-component-dll.ps1 -Platforms '${{ matrix.architecture }}'
+          $dll=Join-Path $env:RUNNER_TEMP 'discogger-sdk-probe/foobar2000/foo_discogger/${{ matrix.architecture }}/Release/foo_discogger.dll'
+          if(-not (Test-Path -LiteralPath $dll -PathType Leaf)){throw 'Runner-only modified Discogger DLL missing'}
+          Write-Host 'MODIFIED_DISCOGGER_ACTUAL_DLL_${{ matrix.architecture }}=PASS'
+      - name: Build pinned Studio default read-only component DLL
+        shell: pwsh
+        working-directory: external/studio-draft
+        run: |
+          $ErrorActionPreference='Stop'
+          ./scripts/build-foobar.ps1 -Platform '${{ matrix.architecture }}' -Configuration Release -PlatformToolset v143
+          if($LASTEXITCODE -ne 0){throw 'Studio build failed'}
+          $dll=Join-Path (Get-Location) 'out/foobar/${{ matrix.architecture }}/Release/foo_music_metadata_studio.dll'
+          if(-not (Test-Path -LiteralPath $dll -PathType Leaf)){throw 'Pinned default Studio DLL missing'}
+          Write-Host 'MMS_ACTUAL_DEFAULT_READONLY_DLL_${{ matrix.architecture }}=PASS'
+      - name: Build the exact Metadata Isolation HEAD with verified SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          ./ci/test-latest-sdk.ps1
+          ./validate_project.ps1
+          $wtl=Join-Path (Get-Location) 'wtl/Include'
+          if(-not (Test-Path -LiteralPath (Join-Path $wtl 'atlapp.h'))){throw 'WTL header absent'}
+          $env:CL='/I"' + $wtl + '" ' + $env:CL
+          & msbuild component.sln /t:Build /p:Configuration=Release /p:Platform=${{ matrix.architecture }} /p:EnableTestProbes=true /p:PlatformToolset=v143 /p:LanguageStandard=stdcpp23 /m:2 /verbosity:minimal
+          if($LASTEXITCODE -ne 0){throw 'Metadata Isolation build failed'}
+      - name: Real original Win32/x64 three-component co-load and synthetic physical safety
+        shell: pwsh
+        env:
+          DISCOGGER_MODIFIED_SOURCE_SHA: 117718ef138fcbe7391c0d4efa177aaa499b2fb9
+          MMS_PINNED_SOURCE_SHA: 565627459c8acb360014c646c3d3837d515af035
+        run: |
+          $ErrorActionPreference='Stop'
+          $arch='${{ matrix.architecture }}'
+          $metadata=if($arch -eq 'Win32'){'build/foo_metadata_isolation.dll'}else{'build/x64/foo_metadata_isolation.dll'}
+          $discDll=Join-Path $env:RUNNER_TEMP "discogger-sdk-probe/foobar2000/foo_discogger/$arch/Release/foo_discogger.dll"
+          $studioDll=Join-Path (Get-Location) "external/studio-draft/out/foobar/$arch/Release/foo_music_metadata_studio.dll"
+          ./tests/run_isolated_virtual_write.ps1 -Architecture $arch -ComponentDll $metadata -CompanionDiscoggerDll $discDll -CompanionDiscoggerConfigDb 'external/discogger-draft/foo_discogger.dll.db' -CompanionStudioDll $studioDll -RunPhysicalMetadata -RunDirectGuard -RunUiContracts -RunRealAuditUia
+          if($LASTEXITCODE -ne 0){throw 'Original foobar three-component host qualification failed'}
+          Write-Host "MODIFIED_DISCOGGER_PHYSICAL_ISOLATION_COLOAD_$arch=PASS"
+          Write-Host "PINNED_STUDIO_DISCOGGER_ISOLATION_PHYSICAL_GUARDS_$arch=PASS"
+          Write-Host "THREE_COMPONENT_NATIVE_PHYSICAL_AUDIT_UIA_$arch=PASS"
+      # Absolutely no upload-artifact, caches, OAuth secrets or user files.

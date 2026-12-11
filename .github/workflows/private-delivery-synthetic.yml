@@ -1,0 +1,106 @@
+name: Private delivery boundary synthetic transfer only
+# Public compute, synthetic nonconfidential payload only. No PR trigger, no
+# private repository token, no actual product binary, no publication.
+on:
+  push:
+    branches: [qa/private-delivery-synthetic-20261211]
+    paths:
+      - '.github/workflows/private-delivery-synthetic.yml'
+permissions:
+  contents: read
+concurrency:
+  group: private-delivery-synthetic-boundary
+  cancel-in-progress: false
+jobs:
+  draft-transfer-probe:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/private-delivery-synthetic-20261211' && github.actor == 'lxsdd' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Synthetic draft-only transfer, anonymous denial, readback and cleanup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile, urllib.request, urllib.error
+          repo="lxsdd/dev-infrastructure-public"
+          prefix="repos/"+repo
+          tag="private-delivery-synthetic-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+          def require(ok,message):
+              if not ok: raise RuntimeError(message)
+          def gh(*args, binary=False):
+              p=subprocess.run(["gh",*args],capture_output=True,check=False)
+              require(p.returncode==0,"GitHub request failed: "+args[0])
+              return p.stdout if binary else p.stdout.decode("utf-8")
+          def api(path):
+              return json.loads(gh("api",path))
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          def denied(url,accept):
+              req=urllib.request.Request(url,headers={"Accept":accept,"User-Agent":"private-delivery-synthetic-probe"})
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(req,timeout=20) as response:
+                      raise RuntimeError("anonymous access not denied")
+              except urllib.error.HTTPError as e:
+                  require(e.code in (401,403,404),"anonymous response not a definitive denial")
+                  return e.code
+          meta=api(prefix)
+          require(meta["owner"]["login"]=="lxsdd" and meta["full_name"]==repo and not meta["private"],"unexpected source repository")
+          # Enumerate repository collaborators, not just the current token's permission.
+          try:
+              pages=json.loads(gh("api","--paginate","--slurp",prefix+"/collaborators?affiliation=all&per_page=100"))
+              require(isinstance(pages,list) and all(isinstance(p,list) for p in pages),"invalid ACL response")
+              writers=[u["login"] for page in pages for u in page if any(u.get("permissions",{}).get(k) is True for k in ("push","maintain","admin"))]
+              require(all(u=="lxsdd" for u in writers),"additional write principals")
+              owner=api(prefix+"/collaborators/lxsdd/permission")
+              require(owner["permission"]=="admin","owner authorization not confirmed")
+              acl=True
+          except (RuntimeError,KeyError,ValueError):
+              acl=False
+          print("DRAFT_OWNER_ONLY_COLLABORATOR_CHECK="+("PASS" if acl else "NOT_VERIFIED"),flush=True)
+          # Only harmless synthetic bytes are eligible even if ACL is unknown.
+          require(not any(x["tag_name"]==tag for page in json.loads(gh("api","--paginate","--slurp",prefix+"/releases?per_page=100")) for x in page),"probe tag already exists")
+          release_id=None
+          asset_id=None
+          with tempfile.TemporaryDirectory(prefix="vault-synthetic-") as tmp:
+              file=pathlib.Path(tmp)/"synthetic.txt"
+              data=b"PUBLIC-SAFE SYNTHETIC TRANSFER TEST v1\n"
+              file.write_bytes(data)
+              digest=hashlib.sha256(data).hexdigest()
+              try:
+                  created=json.loads(gh("api","--method","POST",prefix+"/releases","-f","tag_name="+tag,"-f","target_commitish="+os.environ["GITHUB_SHA"],"-f","name=Synthetic private draft boundary probe","-F","draft=true","-F","prerelease=false"))
+                  release_id=created["id"]
+                  current=api(prefix+"/releases/"+str(release_id))
+                  require(current["draft"] is True and current["tag_name"]==tag and not current["assets"],"draft admission failed")
+                  url=current["upload_url"].split("{",1)[0]+"?name=synthetic.txt"
+                  require(url=="https://uploads.github.com/"+prefix+"/releases/"+str(release_id)+"/assets?name=synthetic.txt","unexpected upload endpoint")
+                  asset=json.loads(gh("api","--method","POST",url,"-H","Content-Type: application/octet-stream","--input",str(file)))
+                  asset_id=asset["id"]
+                  current=api(prefix+"/releases/"+str(release_id))
+                  require(current["draft"] is True and len(current["assets"])==1 and current["assets"][0]["id"]==asset_id,"draft state or asset inventory mismatch")
+                  require(asset["size"]==len(data) and asset.get("digest")=="sha256:"+digest,"asset digest mismatch")
+                  got=gh("api",prefix+"/releases/assets/"+str(asset_id),"-H","Accept: application/octet-stream",binary=True)
+                  require(got==data and hashlib.sha256(got).hexdigest()==digest,"authenticated download byte mismatch")
+                  print("DRAFT_SYNTHETIC_AUTHENTICATED_READBACK=PASS SHA256="+digest,flush=True)
+                  api_url="https://api.github.com/"+prefix+"/releases/assets/"+str(asset_id)
+                  denied(api_url,"application/octet-stream")
+                  browser=asset["browser_download_url"]
+                  require(browser.startswith("https://github.com/"+repo+"/releases/download/"),"unexpected browser asset URL")
+                  denied(browser,"application/octet-stream")
+                  denied("https://api.github.com/"+prefix+"/releases/"+str(release_id),"application/vnd.github+json")
+                  print("DRAFT_ANONYMOUS_DENIAL=PASS api_asset_browser_release",flush=True)
+              finally:
+                  if release_id is not None:
+                      gh("api","--method","DELETE",prefix+"/releases/"+str(release_id))
+                      all_releases=json.loads(gh("api","--paginate","--slurp",prefix+"/releases?per_page=100"))
+                      require(not any(x["id"]==release_id or x["tag_name"]==tag for page in all_releases for x in page),"probe release cleanup failed")
+                      refs=api(prefix+"/git/matching-refs/tags/"+tag)
+                      require(not refs,"unexpected tag exists")
+                      print("DRAFT_SYNTHETIC_CLEANUP=PASS",flush=True)
+          require(acl,"owner-only ACL not established; real binaries remain forbidden")
+          print("SYNTHETIC_DRAFT_TRANSFER_BOUNDARY=PASS; PRODUCT_BYTES=NOT_RUN",flush=True)
+          PY

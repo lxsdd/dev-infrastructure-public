@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        architecture: [Win32, x64]
+        architecture: [x64] # Win32 already terminal PASS: run 48792433168 job 150008748836; unchanged native contract
     steps:
       - name: Exact frozen Metadata Isolation R4 checkout
         uses: actions/checkout@v4
@@ -126,29 +126,84 @@ jobs:
               if not condition: raise RuntimeError(message)
           require(subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()=="f8bd97f7bf21e456e05cf87ca091ceba9158e36d", "frozen source drift")
           require(subprocess.check_output(["git","rev-parse","HEAD^{tree}"],text=True).strip()=="43ab60a52240c8a399635580120d488c6a1dcf50", "frozen tree drift")
-          # The frozen host .ps1 is a CRLF Git blob. Windows checkout may
-          # normalize it; do not treat that as a source edit or ignore other edits.
-          def tracked_changes():
-              raw=subprocess.check_output(["git","diff","--name-only","-z","HEAD"])
-              return {v.decode("utf-8") for v in raw.split(b"\0") if v}
-          before=tracked_changes()
-          require(before <= set(files), "unexpected tracked checkout change before projection")
-          def lf(data):
-              return data.replace(b"\r\n", b"\n")
-          for name,(blob,n) in files.items():
-              require(subprocess.check_output(["git","rev-parse","HEAD:"+name],text=True).strip()==blob, "original blob drift")
-              git_bytes=subprocess.check_output(["git","cat-file","blob",blob])
-              require(hashlib.sha1(b"blob "+str(len(git_bytes)).encode("ascii")+b"\0"+git_bytes).hexdigest()==blob, "original blob bytes mismatch")
+          # R101: validate every frozen tracked path, not just git diff's
+          # normalized view; preserve exact working bytes and Git index.
+          import stat, os
+          def git(*args):
+              return subprocess.check_output(["git",*args])
+          def records(raw):
+              return [v for v in raw.split(b"\0") if v]
+          def tree():
+              result={}
+              for item in records(git("ls-tree","-r","-z","HEAD")):
+                  meta,name=item.split(b"\t",1)
+                  mode,kind,blob=meta.decode("ascii").split()
+                  require(kind=="blob" and mode in ("100644","100755"),"non-ordinary frozen tree entry")
+                  result[name.decode("utf-8")]=(mode,blob)
+              return result
+          def index():
+              result={}
+              for item in records(git("ls-files","--stage","-z")):
+                  meta,name=item.split(b"\t",1)
+                  mode,blob,stage=meta.decode("ascii").split()
+                  require(stage=="0","unmerged index")
+                  result[name.decode("utf-8")]=(mode,blob)
+              return result
+          def regular(name,mode):
               p=pathlib.Path(name)
-              raw=p.read_bytes()
-              require(raw==git_bytes or lf(raw)==lf(git_bytes), "checkout differs beyond CRLF/LF normalization")
-              require(raw.count(old_d.encode())==n and raw.count(old_s.encode())==n, "original pin count drift")
-              require(new_d.encode() not in raw and new_s.encode() not in raw, "unexpected new pin")
+              for q in (p,*p.parents):
+                  st=q.lstat()
+                  require(not stat.S_ISLNK(st.st_mode) and not (getattr(st,"st_file_attributes",0)&0x400),"link/reparse path: "+name)
+              st=p.lstat()
+              require(stat.S_ISREG(st.st_mode),"non-ordinary path: "+name)
+              if os.name!="nt":
+                  require(bool(st.st_mode & stat.S_IXUSR)==(mode=="100755"),"executable mode drift: "+name)
+              return p.read_bytes(),stat.S_IMODE(st.st_mode)
+          def lf(data):
+              return data.replace(b"\r\n",b"\n")
+          def declared_text(name,original,working):
+              attrs=records(git("check-attr","-z","text","eol","--",name))
+              require(len(attrs)==6,"attribute response malformed")
+              values={attrs[i+1]:attrs[i+2] for i in (0,3)}
+              return (values.get(b"text")==b"set" or
+                      (values.get(b"text")==b"auto" and values.get(b"eol") in (b"lf",b"crlf"))) and b"\0" not in original and b"\0" not in working
+          frozen=tree()
+          require(index()==frozen,"Git index differs from frozen tree")
+          require(set(files)<=set(frozen),"projection path missing from frozen tree")
+          snapshot={}
+          normalized=[]
+          # Verify the original attribute policy first, without normalization.
+          require(".gitattributes" in frozen,"missing frozen attributes")
+          attr_blob=frozen[".gitattributes"][1]
+          attr_raw,_=regular(".gitattributes",frozen[".gitattributes"][0])
+          require(attr_raw==git("cat-file","blob",attr_blob),"attribute policy changed")
+          for name,(mode,blob) in frozen.items():
+              raw,working_mode=regular(name,mode)
+              git_bytes=git("cat-file","blob",blob)
+              require(hashlib.sha1(b"blob "+str(len(git_bytes)).encode("ascii")+b"\0"+git_bytes).hexdigest()==blob,"original blob bytes mismatch")
+              if raw!=git_bytes:
+                  print("COLOAD_CHECKOUT_BYTE_DIFFERENCE="+name,flush=True)
+                  require(declared_text(name,git_bytes,raw) and lf(raw)==lf(git_bytes),"non-permitted checkout change: "+name)
+                  normalized.append(name)
+              snapshot[name]=(hashlib.sha256(raw).digest(),working_mode)
+          print("COLOAD_DECLARED_TEXT_NORMALIZATIONS="+str(len(normalized)),flush=True)
+          projected={}
+          for name,(blob,n) in files.items():
+              require(frozen[name][1]==blob,"original projection blob drift")
+              p=pathlib.Path(name)
+              raw,working_mode=regular(name,frozen[name][0])
+              require((hashlib.sha256(raw).digest(),working_mode)==snapshot[name],"pre-projection snapshot drift")
+              require(raw.count(old_d.encode())==n and raw.count(old_s.encode())==n,"original pin count drift")
+              require(new_d.encode() not in raw and new_s.encode() not in raw,"unexpected new pin")
               changed=raw.replace(old_d.encode(),new_d.encode()).replace(old_s.encode(),new_s.encode())
-              require(changed.replace(new_d.encode(),old_d.encode()).replace(new_s.encode(),old_s.encode())==raw, "non-pin delta")
+              require(changed.replace(new_d.encode(),old_d.encode()).replace(new_s.encode(),old_s.encode())==raw,"non-pin delta")
               p.write_bytes(changed)
-              require(p.read_bytes()==changed, "projected file readback mismatch")
-          require(tracked_changes()==set(files), "unexpected tracked source change")
+              projected[name]=(hashlib.sha256(changed).digest(),working_mode)
+          require(index()==frozen,"Git index changed during projection")
+          for name,(mode,blob) in frozen.items():
+              raw,working_mode=regular(name,mode)
+              require((hashlib.sha256(raw).digest(),working_mode)==projected.get(name,snapshot[name]),"unexpected post-projection bytes/mode: "+name)
+          print("COLOAD_R101_FROZEN_TRACKED_SNAPSHOT=PASS "+str(len(frozen)),flush=True)
           print("COLOAD_FROZEN_ORIGINAL_BLOBS_AND_PIN_ONLY_TEST_PROJECTION=PASS")
           '@ | python -
           if($LASTEXITCODE -ne 0){throw 'Exact runner-local pin projection failed'}

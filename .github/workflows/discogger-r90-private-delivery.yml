@@ -1,0 +1,287 @@
+name: Discogger R90 regular candidate private draft delivery
+# Exact owner-authorized one-time private candidate. No public artifacts.
+# The same-repository draft-only storage boundary passed synthetic run 48813364834.
+on:
+  push:
+    branches: [qa/discogger-r90-private-delivery-20261211]
+    paths:
+      - '.github/workflows/discogger-r90-private-delivery.yml'
+permissions:
+  contents: read
+concurrency:
+  group: discogger-r90-private-delivery
+  cancel-in-progress: false
+jobs:
+  exact-regular-candidate:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/discogger-r90-private-delivery-20261211' && github.actor == 'lxsdd' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout immutable R90 product source without persisted credentials
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foo_discogger
+          ref: 117718ef138fcbe7391c0d4efa177aaa499b2fb9
+          persist-credentials: false
+      - name: Verify exact original product and gate provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((& git rev-parse HEAD).Trim() -cne '117718ef138fcbe7391c0d4efa177aaa499b2fb9' -or (& git rev-parse 'HEAD^{tree}').Trim() -cne 'beb4cfc7bbf0b1c7632f3056dda55d23bb02eb42') { throw 'R90 source/tree mismatch' }
+          if ((& git rev-parse 'HEAD:.github/workflows/validation.yml').Trim() -cne '7c57c707c35428a9bd60ed01e8c794e01753bd36') { throw 'R90 original gate mismatch' }
+          foreach ($name in @('DISCOGS_OAUTH_CONSUMER_KEY','DISCOGS_OAUTH_CONSUMER_SECRET','DISCOGS_OAUTH_ACCESS_TOKEN','DISCOGS_OAUTH_TOKEN_SECRET','DISCOGGER_QA_MEDIA_DIR','GH_TOKEN','GITHUB_TOKEN')) {
+            if ([Environment]::GetEnvironmentVariable($name,'Process')) { throw 'Unexpected credential or QA state before build' }
+          }
+          Write-Host 'R90_EXACT_SOURCE_TREE_GATE=PASS'
+      - name: Locate runner-installed Visual Studio MSBuild without third-party setup action
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if(-not (Test-Path -LiteralPath $vswhere)){throw 'VSWhere unavailable on Windows runner'}
+          $msbuild=@(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe')
+          if($msbuild.Count -ne 1 -or -not (Test-Path -LiteralPath $msbuild[0])){throw 'MSBuild v143 toolset unavailable'}
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $msbuild[0])
+          Write-Host 'PROTECTED_NATIVE_GUI_MSBUILD_FOUND=PASS'
+      - name: Checkout exact owner SDK source 2026-10-01 without direct vendor downloads
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foobar2000_component_template
+          ref: 31a35947a7527826c2199491692802e3ce3d8bd7
+          path: external/sdk-template
+          persist-credentials: false
+      - name: Verify audited version-transfer SDK files before staging
+        shell: pwsh
+        run: python scripts/verify-version-transfer-sdk.py external/sdk-template
+      - name: Verify pinned official SDK 2026-10-01 Git source on Windows
+        shell: pwsh
+        run: ./scripts/probe-official-sdk.ps1
+      - name: Compile official SDK core libraries for Win32 and x64 (not Discogger DLL)
+        shell: pwsh
+        run: ./scripts/build-official-sdk-libs.ps1
+      - name: Stage pinned first-party and third-party dependencies for hard DLL build
+        shell: pwsh
+        run: ./scripts/diagnose-component-compile.ps1 -StageOnly
+      - name: HARD GATE - full Win32 x64 Discogger DLL build and link
+        shell: pwsh
+        env:
+          # This macro exists ONLY in the disposable runner's local DLL build.
+          # It is never added to the project, source properties or releases.
+          CL: /DDISCOGGER_RUNNER_MEDIA_QA
+        run: |
+          $env:GITHUB_SHA='117718ef138fcbe7391c0d4efa177aaa499b2fb9'
+          ./scripts/build-component-dll.ps1
+      - name: HARD GATE - real foobar2000 Win32 component host load
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@35369054c56f4c6ccb2f802944e9675852fd35ec
+        with:
+          architecture: Win32
+          component-dll: ${{ runner.temp }}/discogger-sdk-probe/foobar2000/foo_discogger/Win32/Release/foo_discogger.dll
+      - name: HARD GATE - real foobar2000 x64 component host load
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@35369054c56f4c6ccb2f802944e9675852fd35ec
+        with:
+          architecture: x64
+          component-dll: ${{ runner.temp }}/discogger-sdk-probe/foobar2000/foo_discogger/x64/Release/foo_discogger.dll
+      - name: Verify both pinned package host installer caches before native GUI tests
+        shell: pwsh
+        run: python scripts/host-discogger-package.py --verify-installer-cache
+      - name: Stage exact shared synthetic FLAC fixture generator
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/dev-infrastructure-public
+          ref: 35369054c56f4c6ccb2f802944e9675852fd35ec
+          path: external/discogger-rich-fixtures
+          persist-credentials: false
+      - name: HARD GATE - Discogger first-run SQLite configuration and Win32 native GUI
+        shell: pwsh
+        run: ./scripts/host-discogger-gui.ps1 -Architecture Win32 -ComponentDll "$env:RUNNER_TEMP/discogger-sdk-probe/foobar2000/foo_discogger/Win32/Release/foo_discogger.dll"
+      - name: HARD GATE - Discogger first-run SQLite configuration and x64 native GUI
+        shell: pwsh
+        run: ./scripts/host-discogger-gui.ps1 -Architecture x64 -ComponentDll "$env:RUNNER_TEMP/discogger-sdk-probe/foobar2000/foo_discogger/x64/Release/foo_discogger.dll"
+      # The preceding DLLs contain runner-only synthetic QA commands.
+      # After every native GUI/media gate, force a full no-QA rebuild from
+      # the same checked-out source and recheck PE, hashes and QA marker
+      # absence. Keep both DLLs exclusively in ephemeral runner temp.
+      - name: HARD GATE - clean non-QA Win32 x64 DLL rebuild (no artifacts)
+        shell: pwsh
+        run: |
+          $env:GITHUB_SHA='117718ef138fcbe7391c0d4efa177aaa499b2fb9'
+          ./scripts/build-component-dll.ps1 -CleanNonQa
+      - name: HARD GATE - clean non-QA Win32 original foobar host load
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@35369054c56f4c6ccb2f802944e9675852fd35ec
+        with:
+          architecture: Win32
+          component-dll: ${{ runner.temp }}/discogger-sdk-probe/foobar2000/foo_discogger/Win32/Release/foo_discogger.dll
+      - name: HARD GATE - clean non-QA x64 original foobar host load
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@35369054c56f4c6ccb2f802944e9675852fd35ec
+        with:
+          architecture: x64
+          component-dll: ${{ runner.temp }}/discogger-sdk-probe/foobar2000/foo_discogger/x64/Release/foo_discogger.dll
+
+      - name: Build exact retained regular archives and qualify actual package host profiles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GITHUB_SHA='117718ef138fcbe7391c0d4efa177aaa499b2fb9'
+          @'
+          import hashlib, importlib.util, json, os, pathlib, subprocess, sys
+          root=pathlib.Path.cwd()
+          sha=os.environ["GITHUB_SHA"]
+          runner=pathlib.Path(os.environ["RUNNER_TEMP"])
+          scratch=runner/("discogger-r90-candidate-"+os.environ["GITHUB_RUN_ID"])
+          scratch.mkdir()
+          resources=scratch/"source-resources"
+          resources.mkdir()
+          spec=importlib.util.spec_from_file_location("original_qualify",root/"scripts/qualify-component-package.py")
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          for member in mod.MEMBERS[1:]:
+              (resources/member).write_bytes(subprocess.check_output(["git","show",f"{sha}:{member}"],cwd=root))
+          manifest=json.loads((runner/"discogger-native-build-manifest.json").read_text(encoding="utf-8-sig"))
+          records=mod.qualify(resources,runner/"discogger-sdk-probe"/"foobar2000"/"foo_discogger",manifest,sha,scratch)
+          for row in records:
+              package=scratch/row["file"]
+              subprocess.run([sys.executable,str(root/"scripts/host-discogger-package.py"),row["architecture"],str(package),row["package_sha256"],row["dll_sha256"],row["database_sha256"]],check=True,timeout=600)
+              mod.require(mod.digest(package.read_bytes())==row["package_sha256"],"package changed during native profile qualification")
+          (scratch/"receipt.json").write_text(json.dumps(records,sort_keys=True),encoding="utf-8")
+          print("R90_EXACT_RETAINED_PACKAGE_HOSTS=PASS",flush=True)
+          '@ | python -
+          if($LASTEXITCODE -ne 0){throw 'Retained original package qualification failed'}
+      - name: Build exact original pinned predecessor for retained package upgrade
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GITHUB_SHA='117718ef138fcbe7391c0d4efa177aaa499b2fb9'
+          ./scripts/build-discogger-predecessor.ps1
+      - name: Verify actual retained packages against original native predecessor upgrade
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GITHUB_SHA='117718ef138fcbe7391c0d4efa177aaa499b2fb9'
+          @'
+          import hashlib, json, os, pathlib, subprocess, sys
+          root=pathlib.Path.cwd()
+          scratch=pathlib.Path(os.environ["RUNNER_TEMP"])/("discogger-r90-candidate-"+os.environ["GITHUB_RUN_ID"])
+          records=json.loads((scratch/"receipt.json").read_text(encoding="utf-8"))
+          for row in records:
+              package=scratch/row["file"]
+              assert hashlib.sha256(package.read_bytes()).hexdigest()==row["package_sha256"]
+              subprocess.run([sys.executable,str(root/"scripts/host-discogger-upgrade.py"),row["architecture"],str(package),row["package_sha256"],row["dll_sha256"],row["database_sha256"]],check=True,timeout=600)
+              assert hashlib.sha256(package.read_bytes()).hexdigest()==row["package_sha256"]
+          (scratch/"upgrade-pass").write_text("PASS",encoding="ascii")
+          print("R90_EXACT_RETAINED_PACKAGE_UPGRADES=PASS",flush=True)
+          '@ | python -
+          if($LASTEXITCODE -ne 0){throw 'Retained package upgrade qualification failed'}
+      - name: Reverify draft-only ACL and deliver both qualified packages privately
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          @'
+          import hashlib, json, os, pathlib, subprocess, urllib.request, urllib.error, zipfile, struct
+          repo="lxsdd/dev-infrastructure-public"
+          prefix="repos/"+repo
+          sha="117718ef138fcbe7391c0d4efa177aaa499b2fb9"
+          tree="beb4cfc7bbf0b1c7632f3056dda55d23bb02eb42"
+          tag="discogger-r90-private-117718ef-"+os.environ["GITHUB_RUN_ID"]
+          scratch=pathlib.Path(os.environ["RUNNER_TEMP"])/("discogger-r90-candidate-"+os.environ["GITHUB_RUN_ID"])
+          def require(ok,message):
+              if not ok: raise RuntimeError(message)
+          def gh(*args,binary=False):
+              result=subprocess.run(["gh",*args],capture_output=True,check=False)
+              require(result.returncode==0,"GitHub request failed: "+args[0])
+              return result.stdout if binary else result.stdout.decode("utf-8")
+          def api(path):
+              return json.loads(gh("api",path))
+          def pages(path):
+              obj=json.loads(gh("api","--paginate","--slurp",path))
+              require(isinstance(obj,list) and all(isinstance(p,list) for p in obj),"invalid paginated inventory")
+              return [u for p in obj for u in p]
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          def denied(url,accept):
+              req=urllib.request.Request(url,headers={"Accept":accept,"User-Agent":"private-delivery-boundary"})
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(req,timeout=20):
+                      raise RuntimeError("anonymous access not denied")
+              except urllib.error.HTTPError as e:
+                  require(e.code in (401,403,404),"anonymous response not definitive denial")
+          def acl():
+              meta=api(prefix)
+              require(meta["owner"]["login"]=="lxsdd" and meta["full_name"]==repo and not meta["private"],"unexpected delivery repository")
+              writers=[u["login"] for u in pages(prefix+"/collaborators?affiliation=all&per_page=100") if any(u.get("permissions",{}).get(k) is True for k in ("push","maintain","admin"))]
+              require(all(u=="lxsdd" for u in writers),"additional write principals")
+              require(api(prefix+"/collaborators/lxsdd/permission")["permission"]=="admin","owner authorization not confirmed")
+          def no_tag():
+              require(not api(prefix+"/git/matching-refs/tags/"+tag),"unexpected public tag")
+          def get_digest(b):
+              return hashlib.sha256(b).hexdigest()
+          acl()
+          print("R90_DRAFT_OWNER_ONLY_ACL=PASS",flush=True)
+          require(not any(x["tag_name"].startswith("discogger-r90-private-117718ef-") for x in pages(prefix+"/releases?per_page=100")),"existing candidate draft; no duplicate delivery")
+          require((scratch/"upgrade-pass").read_text(encoding="ascii")=="PASS","retained upgrade not proven")
+          records=json.loads((scratch/"receipt.json").read_text(encoding="utf-8"))
+          require(len(records)==2 and {r["architecture"] for r in records}=={"Win32","x64"},"wrong package inventory")
+          require({r["file"] for r in records}=={"foo_discogger_mod_x86.fb2k-component","foo_discogger_mod_x64.fb2k-component"},"wrong package names")
+          for row in records:
+              require(row["source_sha"]==sha and get_digest((scratch/row["file"]).read_bytes())==row["package_sha256"],"retained package identity mismatch")
+          body="PRIVATE OWNER CANDIDATE ONLY — never publish. Exact Discogger R90 source "+sha+" tree "+tree+".\nSoftware 48771269364; live 48783639484 (consumed, not repeated); co-load Win32 48792433168 and x64 48800654801; draft transfer proof 48813364834.\nCurrent build run "+os.environ["GITHUB_RUN_ID"]+" attempt "+os.environ["GITHUB_RUN_ATTEMPT"]+".\n"+json.dumps(records,indent=2,sort_keys=True)
+          release_id=None
+          success=False
+          try:
+              created=json.loads(gh("api","--method","POST",prefix+"/releases","-f","tag_name="+tag,"-f","target_commitish="+os.environ["GITHUB_SHA"],"-f","name=Discogger R90 PRIVATE candidate (do not publish)","-f","body="+body,"-F","draft=true","-F","prerelease=false"))
+              release_id=created["id"]
+              current=api(prefix+"/releases/"+str(release_id))
+              require(current["draft"] is True and current["tag_name"]==tag and not current["assets"],"draft admission failed")
+              no_tag()
+              denied("https://api.github.com/"+prefix+"/releases/"+str(release_id),"application/vnd.github+json")
+              expected_ids=[]
+              for row in records:
+                  acl()
+                  current=api(prefix+"/releases/"+str(release_id))
+                  require(current["draft"] is True and {a["id"] for a in current["assets"]}==set(expected_ids),"draft state or inventory changed")
+                  file=scratch/row["file"]
+                  url=current["upload_url"].split("{",1)[0]+"?name="+row["file"]
+                  require(url=="https://uploads.github.com/"+prefix+"/releases/"+str(release_id)+"/assets?name="+row["file"],"unexpected upload endpoint")
+                  asset=json.loads(gh("api","--method","POST",url,"-H","Content-Type: application/octet-stream","--input",str(file)))
+                  aid=asset["id"]
+                  expected_ids.append(aid)
+                  require(asset["name"]==row["file"] and asset["size"]==file.stat().st_size and asset.get("digest")=="sha256:"+row["package_sha256"],"uploaded asset metadata mismatch")
+                  downloaded=gh("api",prefix+"/releases/assets/"+str(aid),"-H","Accept: application/octet-stream",binary=True)
+                  require(downloaded==file.read_bytes() and get_digest(downloaded)==row["package_sha256"],"authenticated private download mismatch")
+                  # Same actual package bytes that passed original native host and upgrade.
+                  with zipfile.ZipFile(file) as z:
+                      require(z.testzip() is None and get_digest(z.read("foo_discogger.dll"))==row["dll_sha256"] and get_digest(z.read("foo_discogger.dll.db"))==row["database_sha256"],"retained package member mismatch")
+                      dll=z.read("foo_discogger.dll")
+                      pe=struct.unpack_from("<I",dll,60)[0]
+                      require(dll[pe:pe+4]==b"PE\0\0" and struct.unpack_from("<H",dll,pe+4)[0]==({"Win32":0x14c,"x64":0x8664}[row["architecture"]]),"wrong delivered machine")
+                  denied("https://api.github.com/"+prefix+"/releases/assets/"+str(aid),"application/octet-stream")
+                  browser=asset["browser_download_url"]
+                  require(browser.startswith("https://github.com/"+repo+"/releases/download/"),"unexpected browser asset URL")
+                  denied(browser,"application/octet-stream")
+                  print("R90_PRIVATE_"+row["architecture"]+"_READBACK=PASS SHA256="+row["package_sha256"],flush=True)
+              current=api(prefix+"/releases/"+str(release_id))
+              require(current["draft"] is True and {a["id"] for a in current["assets"]}==set(expected_ids) and len(current["assets"])==2,"final draft inventory mismatch")
+              require(not current.get("published_at"),"draft published")
+              no_tag()
+              acl()
+              denied("https://api.github.com/"+prefix+"/releases/"+str(release_id),"application/vnd.github+json")
+              success=True
+              print("R90_PRIVATE_DRAFT_DELIVERY=PASS 2/2; ANONYMOUS_DENIAL=PASS; NO_PUBLIC_TAG=PASS",flush=True)
+          finally:
+              if release_id is not None and not success:
+                  gh("api","--method","DELETE",prefix+"/releases/"+str(release_id))
+                  require(not any(x["id"]==release_id for x in pages(prefix+"/releases?per_page=100")),"failed delivery draft cleanup not proven")
+          '@ | python -
+          if($LASTEXITCODE -ne 0){throw 'Private draft transfer failed'}
+      - name: Remove temporary retained candidate bytes
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP ('discogger-r90-candidate-'+$env:GITHUB_RUN_ID)
+          if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}
+          if(Test-Path -LiteralPath $root){throw 'Temporary package cleanup failed'}
+          Write-Host 'R90_TEMP_CANDIDATE_CLEANUP=PASS'

@@ -114,7 +114,7 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'Frozen original 3-DLL contract failed before adaptation'}
           # Only the three runner-local test/control files may change, and only the two partner SHA literals.
           @'
-          import pathlib, subprocess
+          import hashlib, pathlib, subprocess
           old_d, new_d = "e67f9c97423e2f5a7736e91b3399ac531e05d844", "117718ef138fcbe7391c0d4efa177aaa499b2fb9"
           old_s, new_s = "bcf5d456cdf86fae7d986849468d78f9edb5e995", "565627459c8acb360014c646c3d3837d515af035"
           files = {
@@ -126,18 +126,29 @@ jobs:
               if not condition: raise RuntimeError(message)
           require(subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()=="f8bd97f7bf21e456e05cf87ca091ceba9158e36d", "frozen source drift")
           require(subprocess.check_output(["git","rev-parse","HEAD^{tree}"],text=True).strip()=="43ab60a52240c8a399635580120d488c6a1dcf50", "frozen tree drift")
-          subprocess.run(["git","diff","--exit-code","HEAD","--",*files],check=True)
+          # The frozen host .ps1 is a CRLF Git blob. Windows checkout may
+          # normalize it; do not treat that as a source edit or ignore other edits.
+          def tracked_changes():
+              raw=subprocess.check_output(["git","diff","--name-only","-z","HEAD"])
+              return {v.decode("utf-8") for v in raw.split(b"\0") if v}
+          before=tracked_changes()
+          require(before <= set(files), "unexpected tracked checkout change before projection")
+          def lf(data):
+              return data.replace(b"\r\n", b"\n")
           for name,(blob,n) in files.items():
               require(subprocess.check_output(["git","rev-parse","HEAD:"+name],text=True).strip()==blob, "original blob drift")
+              git_bytes=subprocess.check_output(["git","cat-file","blob",blob])
+              require(hashlib.sha1(b"blob "+str(len(git_bytes)).encode("ascii")+b"\0"+git_bytes).hexdigest()==blob, "original blob bytes mismatch")
               p=pathlib.Path(name)
               raw=p.read_bytes()
+              require(raw==git_bytes or lf(raw)==lf(git_bytes), "checkout differs beyond CRLF/LF normalization")
               require(raw.count(old_d.encode())==n and raw.count(old_s.encode())==n, "original pin count drift")
               require(new_d.encode() not in raw and new_s.encode() not in raw, "unexpected new pin")
               changed=raw.replace(old_d.encode(),new_d.encode()).replace(old_s.encode(),new_s.encode())
               require(changed.replace(new_d.encode(),old_d.encode()).replace(new_s.encode(),old_s.encode())==raw, "non-pin delta")
               p.write_bytes(changed)
-          actual=set(subprocess.check_output(["git","diff","--name-only","HEAD"],text=True).splitlines())
-          require(actual==set(files), "unexpected tracked source change")
+              require(p.read_bytes()==changed, "projected file readback mismatch")
+          require(tracked_changes()==set(files), "unexpected tracked source change")
           print("COLOAD_FROZEN_ORIGINAL_BLOBS_AND_PIN_ONLY_TEST_PROJECTION=PASS")
           '@ | python -
           if($LASTEXITCODE -ne 0){throw 'Exact runner-local pin projection failed'}

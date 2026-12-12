@@ -1,0 +1,148 @@
+name: LightCadence confidential NAS candidate delivery
+on:
+  push:
+    branches: [qa/lightcadence-private-candidate-delivery]
+    paths:
+      - 'qa/lightcadence-private-candidate.json'
+permissions:
+  contents: read
+concurrency:
+  group: lightcadence-private-candidate-delivery
+  cancel-in-progress: false
+jobs:
+  exact-candidate:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/lightcadence-private-candidate-delivery' && github.actor == 'lxsdd' && github.triggering_actor == 'lxsdd' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: delivery-infrastructure
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: lxsdd/lightcadence
+          ref: ec836fed05e8cba340a144b052813a3bfd6b6c68
+          path: product
+          persist-credentials: false
+      - name: Admit exact source, tree and original packager
+        working-directory: product
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          c=json.loads(pathlib.Path("../delivery-infrastructure/qa/lightcadence-private-candidate.json").read_text())
+          def git(*args): return subprocess.check_output(["git",*args],text=True).strip()
+          assert c["source_repository"]=="lxsdd/lightcadence"
+          assert git("rev-parse","HEAD")==c["source_sha"]
+          assert git("rev-parse","HEAD^{tree}")==c["source_tree"]
+          assert git("rev-parse","HEAD:.github/workflows/engine-ci.yml")==c["workflow_blob"]
+          assert git("rev-parse","HEAD:deployment/prepare_preview.py")==c["packager_blob"]
+          print("LC_EXACT_SOURCE_TREE_PACKAGER=PASS")
+          PY
+      - name: Original frontend build and browser qualification
+        working-directory: product/frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npx --no-install playwright install chromium
+          npm test
+      - name: Original NAS packager and actual extracted package native qualification
+        working-directory: product
+        run: |
+          sha="$(git rev-parse HEAD)"
+          tree="$(git rev-parse HEAD^{tree})"
+          archive="$RUNNER_TEMP/lightcadence-native.tar.gz"
+          git archive --format=tar.gz --prefix="lightcadence-$sha/" "$sha" > "$archive"
+          # Runner home is protected; /tmp is not a trusted staging parent.
+          stage="$HOME/lightcadence-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          # Reproduce the root-owned protected NAS preparation mode.
+          (umask 077; python3 deployment/prepare_preview.py prepare-archive --sha "$sha" --tree "$tree" --archive "$archive" --destination "$stage" --hardware-candidate)
+          python3 deployment/prepare_preview.py verify "$stage"
+          cmp custom_components/lightcadence/frontend/panel.js "$stage/custom_components/lightcadence/frontend/panel.js"
+          LIGHTCADENCE_BUILD_PATH="$stage" LIGHTCADENCE_TOKEN_PATH="$RUNNER_TEMP/synthetic-token" LIGHTCADENCE_LIBRARY_PATH="$RUNNER_TEMP/synthetic-library" docker compose -f "$stage/compose.yaml" -f "$stage/compose.library.yaml" config --quiet
+          cmp compose.simulation.yaml "$stage/compose.simulation.yaml"
+          python3 deployment/check_simulation_compose.py "$stage"
+          root="$HOME/lightcadence-delivery-$GITHUB_RUN_ID"
+          mkdir -m 700 "$root"
+          export LC_STAGE="$stage" LC_ROOT="$root" LC_SHA="$sha"
+          python3 - <<'PY'
+          import os, pathlib, tarfile
+          root=pathlib.Path(os.environ["LC_ROOT"])
+          stage=pathlib.Path(os.environ["LC_STAGE"])
+          output=root/("LightCadence-NAS-"+os.environ["LC_SHA"][:12]+".tar.gz")
+          with tarfile.open(output,"x:gz") as archive:
+              for p in sorted(stage.iterdir()):
+                  archive.add(p,arcname=p.name)
+          extracted=root/"extracted"
+          extracted.mkdir(mode=0o700)
+          with tarfile.open(output,"r:gz") as archive:
+              members=archive.getmembers()
+              assert len({m.name for m in members})==len(members)
+              assert all((m.isdir() or m.isfile()) and not m.name.startswith("/") and ".." not in pathlib.PurePosixPath(m.name).parts for m in members)
+              archive.extractall(extracted,filter="data")
+          assert (stage/"build-manifest.json").read_bytes()==(extracted/"build-manifest.json").read_bytes()
+          print("LC_ACTUAL_ARCHIVE_EXTRACTED=PASS")
+          PY
+          stage="$root/extracted"
+          python3 deployment/prepare_preview.py verify "$stage"
+          cmp custom_components/lightcadence/frontend/panel.js "$stage/custom_components/lightcadence/frontend/panel.js"
+          cmp compose.hardware-test.yaml "$stage/compose.hardware-test.yaml"
+          cmp compose.simulation.yaml "$stage/compose.simulation.yaml"
+          LIGHTCADENCE_BUILD_PATH="$stage" LIGHTCADENCE_TOKEN_PATH="$RUNNER_TEMP/synthetic-token" LIGHTCADENCE_DEVICE_PATH="$RUNNER_TEMP/synthetic-devices" LIGHTCADENCE_JOURNAL_PATH="$RUNNER_TEMP/synthetic-journal" LIGHTCADENCE_LIBRARY_PATH="$RUNNER_TEMP/synthetic-library" docker compose -f "$stage/compose.yaml" -f "$stage/compose.hardware-test.yaml" -f "$stage/compose.library.yaml" config --quiet
+          docker build -t lightcadence-native-ci "$stage"
+          python3 deployment/check_simulation_compose.py "$stage" --probe-image lightcadence-native-ci
+          # The deployed UID must read every original engine byte, not just build the image.
+          docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python lightcadence-native-ci -c '
+          import hashlib, json, os, pathlib, sys
+          assert os.geteuid() == 10001 and os.getegid() == 10001
+          manifest = json.load(sys.stdin)
+          expected = {k: v for k, v in manifest["files"].items() if k.startswith("engine/")}
+          root = pathlib.Path("/app")
+          actual = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in (root / "engine").rglob("*") if p.is_file()}
+          assert expected and actual == expected, "native engine payload unreadable or changed"
+          import engine.lightcadence_engine.server
+          print("NATIVE_RESTRICTIVE_UMASK_ENGINE_IMPORT_PASS", len(actual))
+          ' < "$stage/build-manifest.json"
+      - name: Actual extracted package original engine HTTP tests
+        working-directory: product
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 --cap-drop ALL -v "$PWD/tests:/app/tests:ro" lightcadence-native-ci python -m unittest discover -s tests -v
+      - name: Original HA runtime against actual extracted integration and engine
+        working-directory: product
+        run: |
+          image="ghcr.io/home-assistant/home-assistant:2026.11.2@sha256:493a07e8f6530fc640223f4a0a5248f20a61ca2f718bb1d31efbf08a2c5ea28f"
+          docker pull "$image"
+          network="lightcadence-delivery-ha-$GITHUB_RUN_ID"
+          docker network create --internal "$network"
+          trap 'docker network rm "$network" >/dev/null' EXIT
+          test "$(docker network inspect --format '{{.Internal}}' "$network")" = true
+          stage="$HOME/lightcadence-delivery-$GITHUB_RUN_ID/extracted"
+          docker run --rm --network "$network" --cap-drop ALL --entrypoint python -e PYTHONPATH=/src -v "$PWD:/src:ro" -v "$stage/custom_components:/src/custom_components:ro" -v "$stage/engine:/src/engine:ro" "$image" /src/tests/ha_runtime.py
+      - name: Seal actual archive qualification receipt
+        working-directory: product
+        run: |
+          root="$HOME/lightcadence-delivery-$GITHUB_RUN_ID"
+          python3 deployment/prepare_preview.py verify "$root/extracted"
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          c=json.loads(pathlib.Path("../delivery-infrastructure/qa/lightcadence-private-candidate.json").read_text())
+          root=pathlib.Path.home()/("lightcadence-delivery-"+os.environ["GITHUB_RUN_ID"])
+          p=root/("LightCadence-NAS-"+c["source_sha"][:12]+".tar.gz")
+          row={"source_sha":c["source_sha"],"source_tree":c["source_tree"],"package_sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"size":p.stat().st_size,"extracted_manifest":"PASS","native_container":"PASS","engine_tests":"PASS","frontend_identity":"PASS","ha_runtime":"PASS"}
+          (root/"qualified.json").write_text(json.dumps(row))
+          print("LC_ACTUAL_PACKAGE_QUALIFICATION=PASS")
+          PY
+      - name: Existing owner-only draft boundary and authenticated exact byte readback
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I delivery-infrastructure/shared/ci/lightcadence_private_delivery.py
+      - name: Remove temporary candidate copies
+        if: always()
+        run: |
+          rm -rf -- "$HOME/lightcadence-delivery-$GITHUB_RUN_ID" "$HOME/lightcadence-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$RUNNER_TEMP/lightcadence-native.tar.gz"
+          test ! -e "$HOME/lightcadence-delivery-$GITHUB_RUN_ID"
+          test ! -e "$HOME/lightcadence-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo LC_TEMP_CLEANUP=PASS

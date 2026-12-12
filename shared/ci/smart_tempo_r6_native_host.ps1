@@ -37,6 +37,18 @@ public static class R6NativeWindow {
  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int cmd);
+ public static bool FocusOwned(IntPtr h,uint pid){
+  uint owner;GetWindowThreadProcessId(h,out owner);
+  if(owner!=pid||!IsWindowVisible(h))return false;
+  ShowWindow(h,9);SetForegroundWindow(h);
+  System.Threading.Thread.Sleep(300);
+  IntPtr fg=GetForegroundWindow();
+  uint active;GetWindowThreadProcessId(fg,out active);
+  return fg==h&&active==pid;
+ }
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h,StringBuilder b,int cap);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h,StringBuilder b,int cap);
  [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
@@ -75,8 +87,8 @@ $target=Join-Path $rootFull ('host-'+$Architecture)
 $exe=Join-Path $target 'foobar2000.exe'
 $dll=Join-Path $target 'components/foo_smart_tempo.dll'
 $statePath=Join-Path $Evidence 'host.json'
-function Forward([string]$args){
- $q=Start-Process -FilePath $exe -WorkingDirectory $target -ArgumentList $args -PassThru
+function Forward([string]$CommandLine){
+ $q=Start-Process -FilePath $exe -WorkingDirectory $target -ArgumentList $CommandLine -PassThru
  try{if(-not $q.WaitForExit(20000) -or $q.ExitCode -ne 0){throw 'Native command did not complete'}}finally{if(-not $q.HasExited){Stop-Process -Id $q.Id -Force}}
 }
 function Windows([uint32]$id,[string]$pattern){
@@ -135,9 +147,39 @@ function Read-Controls([IntPtr]$w){
  }
  return @($rows|Sort-Object id,class,text)
 }
+function Find-Preferences([uint32]$id,[int]$seconds){
+ $until=[DateTime]::UtcNow.AddSeconds($seconds)
+ do{
+  $found=@()
+  foreach($window in [R6NativeWindow]::Windows($id)){
+   try{
+    $rootEl=[System.Windows.Automation.AutomationElement]::FromHandle($window)
+    $conditions=[System.Windows.Automation.AndCondition]::new(
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Smart Tempo'),
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TreeItem))
+    $matches=$rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants,$conditions)
+    if($matches.Count -eq 1){$found+= $window}
+   }catch{}
+  }
+  if($found.Count -gt 1){throw 'Ambiguous original preferences window'}
+  if($found.Count -eq 1){return $found[0]}
+  Start-Sleep -Milliseconds 250
+ }while([DateTime]::UtcNow -lt $until)
+ return [IntPtr]::Zero
+}
 function Get-Settings([uint32]$id){
- Forward '/command:Preferences'
- $w=Wait-Window $id '^Preferences(?:.*)?$' 20
+ # The original pilot proved that title-only recognition failed. Identify
+ # the genuine preferences tree rather than assuming an English title prefix.
+ Forward '/command:"Preferences"'
+ $w=Find-Preferences $id 10
+ if($w -eq [IntPtr]::Zero){
+  # Use foobar2000's own Preferences shortcut only on the exact owned host.
+  $main=(Get-Process -Id $id).MainWindowHandle
+  if($main -eq [IntPtr]::Zero -or -not [R6NativeWindow]::FocusOwned($main,$id)){throw 'Cannot focus isolated original host for preferences'}
+  [Windows.Forms.SendKeys]::SendWait('^p')
+  $w=Find-Preferences $id 20
+ }
+ if($w -eq [IntPtr]::Zero){throw 'Original preferences tree not observed after CLI and native shortcut'}
  if(-not (Select-UIA $w 'Smart Tempo' ([System.Windows.Automation.ControlType]::TreeItem))){throw 'Smart Tempo preferences page not observed'}
  $tabs=@()
  $tagging=Select-UIA $w 'Tagging' ([System.Windows.Automation.ControlType]::TabItem)
@@ -220,13 +262,13 @@ try{
  if($files.Count -lt 1 -or $files.Count -gt 40){throw 'Unexpected synthetic input count'}
  foreach($f in $files){if(-not [IO.Path]::GetFullPath($f).StartsWith($rootFull+'\',[StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $f -PathType Leaf)){throw 'Non-isolated input refused'}}
  $before=@($files|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
- $args=($files|ForEach-Object{Quote-Arg $_}) -join ' '
- if(-not $Negative){Forward ('/add /immediate '+$args);Start-Sleep -Seconds 3}
+ $fileArgs=($files|ForEach-Object{Quote-Arg $_}) -join ' '
+ if(-not $Negative){Forward ('/add /immediate '+$fileArgs);Start-Sleep -Seconds 3}
  $dbBefore=@(Snapshot-Database)
  $prior=Console-Text $proc.Id
  if($prior -match 'foo_smart_tempo: \[[^\r\n]+\] Final Output:'){throw 'Non-fresh native console'}
  # The command is the original analysis-only context command. Never invoke Update files.
- Forward ('/context_command:"Smart Tempo Analysis" '+$args)
+ Forward ('/context_command:"Smart Tempo Analysis" '+$fileArgs)
  $deadline=[DateTime]::UtcNow.AddMinutes(7)
  $completed=$false
  $errorObserved=$false

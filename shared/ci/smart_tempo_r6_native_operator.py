@@ -250,10 +250,17 @@ def execute():
         state.update(status="COMPLETE",report_sha256=filehash(OUT/"report-400.json"))
         dump(OUT/"state.json",state)
         print("R6_ACTUAL_NATIVE_ORIGINAL_OBSERVATIONS=800",flush=True)
-    except Exception:
+    except Exception as exc:
         state["status"]="NATIVE_EXECUTION_INCOMPLETE"
+        # This executes without credentials. Keep concise diagnostic text and
+        # command log tails only in the authenticated draft receipt.
+        trace=traceback.format_exc()
+        match=re.search(r"actual subprocess failed: ([A-Za-z0-9.-]+\.log)",str(exc))
+        logs=[p for p in OUT.rglob("*.log") if match and p.name==match.group(1)]
+        state["failure_diagnosis"]={"traceback":trace[-5000:],
+            "command_log_tails":{p.relative_to(OUT).as_posix():p.read_text(encoding="utf-8-sig",errors="replace")[-3500:] for p in logs[-2:]}}
         dump(OUT/"state.json",state)
-        (OUT/"private-execution-error.txt").write_text(traceback.format_exc(),encoding="utf-8")
+        (OUT/"private-execution-error.txt").write_text(trace,encoding="utf-8")
         print("R6_NATIVE_EXECUTION_INCOMPLETE; protected evidence will be returned",flush=True)
         raise
 def deliver():
@@ -283,6 +290,7 @@ def deliver():
              "pilot":state["pilot"],"sealed":state["sealed"],"verified_original_observations":state["verified_original_observations"],
              "archive_sha256":t.digest(data),"archive_size":len(data),"report_sha256":state.get("report_sha256"),
              "scope":"original R6 native results only; incomplete is not a reference"}
+    if state.get("failure_diagnosis"): summary["failure_diagnosis"]=state["failure_diagnosis"]
     body="PRIVATE OWNER ONLY — never publish.\n"+json.dumps(summary,sort_keys=True,indent=2)
     rid=None
     try:

@@ -36,10 +36,81 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Verify reviewed parent, marker-only change and successful secret-free review
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $requestPath = 'qa/smart-tempo-210-reference-request.json'
+          $scriptPath = 'shared/ci/smart_tempo_reference_transport.py'
+          $workflowPath = '.github/workflows/smart-tempo-r6-protected-transport.yml'
+          $request = Get-Content -LiteralPath $requestPath -Raw | ConvertFrom-Json
+          $parent = (& git rev-parse 'HEAD^').Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -cnotmatch '^[a-f0-9]{40}
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_reference_transport.py --selftest
+      - name: Authenticated private archive admission and confidential draft receipt
+        shell: pwsh
+        env:
+          ST_R6_VAULT_TOKEN: ${{ secrets.SMART_TEMPO_R6_VAULT_READ }}
+          ST_R6_SPEC: ${{ secrets.SMART_TEMPO_R6_REFERENCE_SPEC }}
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_reference_transport.py --protected-transfer
+# No original execution, production writes, private source checkout, artifact
+# uploads, caches or public release/tag. No protected PR event or automatic retry.
+ -or $parent -cne $request.reviewed_head) { throw 'Reviewed parent mismatch' }
+          if ((& git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          $paths = @(& git diff-tree --no-commit-id --name-only -r HEAD)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 1 -or $paths[0] -cne $requestPath) { throw 'Only the protected request marker may change' }
+          foreach ($item in @(@{path=$scriptPath; expected=$request.script_blob},@{path=$workflowPath; expected=$request.workflow_blob})) {
+            if ($item.expected -cnotmatch '^[a-f0-9]{40}
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_reference_transport.py --selftest
+      - name: Authenticated private archive admission and confidential draft receipt
+        shell: pwsh
+        env:
+          ST_R6_VAULT_TOKEN: ${{ secrets.SMART_TEMPO_R6_VAULT_READ }}
+          ST_R6_SPEC: ${{ secrets.SMART_TEMPO_R6_REFERENCE_SPEC }}
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_reference_transport.py --protected-transfer
+# No original execution, production writes, private source checkout, artifact
+# uploads, caches or public release/tag. No protected PR event or automatic retry.
+ -or (& git rev-parse "HEAD:$($item.path)").Trim() -cne $item.expected -or (& git rev-parse "${parent}:$($item.path)").Trim() -cne $item.expected) { throw 'Reviewed source blob mismatch' }
+          }
+          $reviewId = [string]$request.review_run_id
+          if ($reviewId -cnotmatch '^[0-9]+
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_reference_transport.py --selftest
+      - name: Authenticated private archive admission and confidential draft receipt
+        shell: pwsh
+        env:
+          ST_R6_VAULT_TOKEN: ${{ secrets.SMART_TEMPO_R6_VAULT_READ }}
+          ST_R6_SPEC: ${{ secrets.SMART_TEMPO_R6_REFERENCE_SPEC }}
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_reference_transport.py --protected-transfer
+# No original execution, production writes, private source checkout, artifact
+# uploads, caches or public release/tag. No protected PR event or automatic retry.
+) { throw 'Review run identity invalid' }
+          $reviewRaw = & gh api "repos/lxsdd/dev-infrastructure-public/actions/runs/$reviewId" 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'Review run lookup failed' }
+          $review = $reviewRaw | ConvertFrom-Json
+          if ($review.head_sha -cne $parent -or $review.event -cne 'pull_request' -or $review.status -cne 'completed' -or $review.conclusion -cne 'success' -or $review.path -cne $workflowPath -or $review.run_attempt -ne 1) { throw 'Exact secret-free review is not successful' }
+          $jobsRaw = & gh api "repos/lxsdd/dev-infrastructure-public/actions/runs/$reviewId/jobs" 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'Review job lookup failed' }
+          $jobs = ($jobsRaw | ConvertFrom-Json).jobs
+          $testJobs = @($jobs | Where-Object { $_.name -ceq 'secret-free-transport-review' })
+          $protectedJobs = @($jobs | Where-Object { $_.name -ceq 'protected-reference-transfer' })
+          if ($testJobs.Count -ne 1 -or $testJobs[0].conclusion -cne 'success' -or $protectedJobs.Count -ne 1 -or $protectedJobs[0].conclusion -cne 'skipped') { throw 'Secret-free job boundary mismatch' }
+          $artifactsRaw = & gh api "repos/lxsdd/dev-infrastructure-public/actions/runs/$reviewId/artifacts" 2>$null
+          if ($LASTEXITCODE -ne 0 -or ($artifactsRaw | ConvertFrom-Json).total_count -ne 0) { throw 'Review artifacts are not empty' }
+          Write-Host 'R6_REVIEWED_SOURCE_ADMISSION=PASS'
       - name: Recheck secret-free input admission contract
         shell: pwsh
         run: python -I shared/ci/smart_tempo_reference_transport.py --selftest

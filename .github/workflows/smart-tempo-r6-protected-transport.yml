@@ -1,0 +1,54 @@
+name: Smart Tempo R6 protected reference transport
+# Existing PR65 host/input preflight stays unchanged. PR jobs are secret-free.
+# The separate owner-push marker is deliberately absent until the dedicated
+# environment is configured and the review job is terminal successful.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/smart-tempo-r6-protected-transport.yml'
+      - 'shared/ci/smart_tempo_reference_transport.py'
+  push:
+    branches: [qa/smart-tempo-210-r6-reference]
+    paths:
+      - 'qa/smart-tempo-210-reference-request.json'
+permissions:
+  contents: read
+concurrency:
+  group: smart-tempo-r6-protected-transport
+  cancel-in-progress: false
+jobs:
+  secret-free-transport-review:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/smart-tempo-210-r6-reference'
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test protected transport contract with synthetic bytes only
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_reference_transport.py --selftest
+  protected-reference-transfer:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/smart-tempo-210-r6-reference' && github.actor == 'lxsdd' && github.triggering_actor == 'lxsdd' && github.run_attempt == 1
+    environment: smart-tempo-210-reference
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Recheck secret-free input admission contract
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_reference_transport.py --selftest
+      - name: Authenticated private archive admission and confidential draft receipt
+        shell: pwsh
+        env:
+          ST_R6_VAULT_TOKEN: ${{ secrets.SMART_TEMPO_R6_VAULT_READ }}
+          ST_R6_SPEC: ${{ secrets.SMART_TEMPO_R6_REFERENCE_SPEC }}
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_reference_transport.py --protected-transfer
+# No original execution, production writes, private source checkout, artifact
+# uploads, caches or public release/tag. No protected PR event or automatic retry.

@@ -148,18 +148,14 @@ function Read-Controls([IntPtr]$w){
  return @($rows|Sort-Object id,class,text)
 }
 function Find-Preferences([uint32]$id,[int]$seconds){
+ # Find the genuine settings dialog independently of its selected/expanded page.
  $until=[DateTime]::UtcNow.AddSeconds($seconds)
  do{
   $found=@()
   foreach($window in [R6NativeWindow]::Windows($id)){
-   try{
-    $rootEl=[System.Windows.Automation.AutomationElement]::FromHandle($window)
-    $conditions=[System.Windows.Automation.AndCondition]::new(
-      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Smart Tempo'),
-      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TreeItem))
-    $matches=$rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants,$conditions)
-    if($matches.Count -eq 1){$found+= $window}
-   }catch{}
+   $title=[R6NativeWindow]::Title($window)
+   $trees=@([R6NativeWindow]::Children($window)|Where-Object{[R6NativeWindow]::Class($_) -ceq 'SysTreeView32'})
+   if($title -match '(?i)\bPreferences\b' -and $trees.Count -eq 1){$found+= $window}
   }
   if($found.Count -gt 1){throw 'Ambiguous original preferences window'}
   if($found.Count -eq 1){return $found[0]}
@@ -167,20 +163,61 @@ function Find-Preferences([uint32]$id,[int]$seconds){
  }while([DateTime]::UtcNow -lt $until)
  return [IntPtr]::Zero
 }
+function Select-TempoTree([IntPtr]$w){
+ # UIA may not expose descendants of collapsed branches. Expand real tree
+ # nodes only, never click settings, write buttons or unrelated dialog controls.
+ $tree=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -ceq 'SysTreeView32'})
+ if($tree.Count -ne 1){throw 'Original preferences tree ambiguous'}
+ $el=[System.Windows.Automation.AutomationElement]::FromHandle($tree[0])
+ $kind=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TreeItem)
+ for($pass=0;$pass -lt 12;$pass++){
+  $nodes=$el.FindAll([System.Windows.Automation.TreeScope]::Descendants,$kind)
+  if($nodes.Count -gt 500){throw 'Original preferences tree exceeds bound'}
+  $inventory=@(foreach($node in $nodes){$node.Current.Name})
+  Save-Json $inventory (Join-Path $Evidence 'preferences-tree.json')
+  $matched=@($nodes|Where-Object{$_.Current.Name -ceq 'Smart Tempo'})
+  if($matched.Count -gt 1){throw 'Ambiguous Smart Tempo settings page'}
+  if($matched.Count -eq 1){
+   $pat=$matched[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+   $pat.Select()
+   Start-Sleep -Milliseconds 750
+   if(-not $pat.Current.IsSelected){throw 'Smart Tempo tree selection not verified'}
+   return
+  }
+  $expanded=$false
+  foreach($node in $nodes){
+   $pat=$null
+   if($node.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pat) -and $pat.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed){
+    $pat.Expand()
+    $expanded=$true
+   }
+  }
+  if(-not $expanded){break}
+  Start-Sleep -Milliseconds 500
+ }
+ throw 'Smart Tempo page absent from expanded original preferences tree'
+}
 function Get-Settings([uint32]$id){
- # The original pilot proved that title-only recognition failed. Identify
- # the genuine preferences tree rather than assuming an English title prefix.
- Forward '/command:"Preferences"'
- $w=Find-Preferences $id 10
+ # Use the actual host's full File/Preferences menu command. Prefer a
+ # uniquely observed existing settings dialog; don't toggle it closed.
+ $w=Find-Preferences $id 1
  if($w -eq [IntPtr]::Zero){
-  # Use foobar2000's own Preferences shortcut only on the exact owned host.
+  Forward '/show'
+  Forward '/command:"File/Preferences"'
+  $w=Find-Preferences $id 10
+ }
+ if($w -eq [IntPtr]::Zero){
+  Forward '/command:Preferences'
+  $w=Find-Preferences $id 5
+ }
+ if($w -eq [IntPtr]::Zero){
   $main=(Get-Process -Id $id).MainWindowHandle
   if($main -eq [IntPtr]::Zero -or -not [R6NativeWindow]::FocusOwned($main,$id)){throw 'Cannot focus isolated original host for preferences'}
   [Windows.Forms.SendKeys]::SendWait('^p')
-  $w=Find-Preferences $id 20
+  $w=Find-Preferences $id 15
  }
- if($w -eq [IntPtr]::Zero){throw 'Original preferences tree not observed after CLI and native shortcut'}
- if(-not (Select-UIA $w 'Smart Tempo' ([System.Windows.Automation.ControlType]::TreeItem))){throw 'Smart Tempo preferences page not observed'}
+ if($w -eq [IntPtr]::Zero){throw 'Original preferences dialog not observed via full menu, leaf or native shortcut'}
+ Select-TempoTree $w
  $tabs=@()
  $tagging=Select-UIA $w 'Tagging' ([System.Windows.Automation.ControlType]::TabItem)
  $auto=@(Button $w '^(?:Write tags automatically|Automatically write tags|Automatically update BPM tags)$')
@@ -202,7 +239,7 @@ function Snapshot-Database{
 }
 function Console-Text([uint32]$id){
  $existing=@(Windows $id '^Console$')
- if($existing.Count -eq 0){Forward '/command:Console'}
+ if($existing.Count -eq 0){Forward '/command:"View/Console"'}
  $w=Wait-Window $id '^Console$' 15
  $copy=@(Button $w '^&?Copy(?: all)?$')
  if($copy.Count -eq 1){
@@ -243,6 +280,17 @@ if($Mode -eq 'Prepare'){
    }catch{}
   }
   if(-not $loaded){throw 'Original component not loaded'}
+  # Wait for the default UI to become responsive after module admission.
+  # A fresh portable host may display its genuine first-start layout dialog.
+  # Only the exact layout dialog's own OK is eligible; no component config is changed.
+  Start-Sleep -Seconds 3
+  $firstRun=@(Windows $proc.Id '^Quick Appearance Setup$')
+  if($firstRun.Count -gt 1){throw 'Ambiguous first-start layout dialog'}
+  if($firstRun.Count -eq 1){
+   $ok=@(Button $firstRun[0] '^&?OK$')
+   if($ok.Count -ne 1 -or -not [R6NativeWindow]::Click($ok[0])){throw 'Default disposable layout confirmation unavailable'}
+   Start-Sleep -Seconds 2
+  }
   $settings=Get-Settings $proc.Id
   Save-Json $settings (Join-Path $Evidence 'settings.json')
   $version=(Get-Item -LiteralPath $exe).VersionInfo.ProductVersion

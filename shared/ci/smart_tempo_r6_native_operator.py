@@ -259,6 +259,13 @@ def execute():
         logs=[p for p in OUT.rglob("*.log") if match and p.name==match.group(1)]
         state["failure_diagnosis"]={"traceback":trace[-5000:],
             "command_log_tails":{p.relative_to(OUT).as_posix():p.read_text(encoding="utf-8-sig",errors="replace")[-3500:] for p in logs[-2:]}}
+        # Include only owned-host UI diagnostics in the protected receipt.
+        # This avoids a second diagnostic job if a real native step fails.
+        ui={}
+        for name in ("native-windows.json","preferences-tree.json"):
+            for p in list(OUT.rglob(name))[-2:]:
+                ui[p.relative_to(OUT).as_posix()]=p.read_text(encoding="utf-8-sig",errors="replace")[:6000]
+        state["failure_diagnosis"]["native_ui"]=ui
         dump(OUT/"state.json",state)
         (OUT/"private-execution-error.txt").write_text(trace,encoding="utf-8")
         print("R6_NATIVE_EXECUTION_INCOMPLETE; protected evidence will be returned",flush=True)

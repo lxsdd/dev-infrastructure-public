@@ -16,6 +16,8 @@ import zipfile
 
 OWNER = "lxsdd"
 VAULT = "lxsdd/foo_smart_tempo"
+# Only this separately authorized private internal reference tag is eligible.
+INTERNAL_REFERENCE_TAG = "internal-reference-smart-tempo-2.1.0-r6-20261212"
 DEST = "lxsdd/dev-infrastructure-public"
 BRANCH = "refs/heads/qa/smart-tempo-210-r6-reference"
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -32,7 +34,8 @@ _STAGE = "INITIAL"
 _STAGE_NAMES = frozenset({
     "INITIAL", "CONTEXT", "SPEC", "TOKEN_SETUP", "RETURN_ACL",
     "VAULT_ACL", "VAULT_REPO_METADATA", "VAULT_COLLABORATOR_LIST",
-    "VAULT_OWNER_PERMISSION", "VAULT_DRAFT_METADATA", "VAULT_ANONYMOUS_DENIAL",
+    "VAULT_OWNER_PERMISSION", "VAULT_INTERNAL_REFERENCE_METADATA", "VAULT_INTERNAL_TAG",
+    "VAULT_ANONYMOUS_DENIAL",
     "VAULT_DOWNLOAD", "ARCHIVE_IDENTITY", "VAULT_RECHECK",
     "RETURN_DRAFT_TRANSFER", "TEMP_CLEANUP", "COMPLETE"
 })
@@ -42,7 +45,8 @@ _REASON_NAMES = frozenset({
     "GITHUB_REQUEST", "GITHUB_HTTP_401", "GITHUB_HTTP_403", "GITHUB_HTTP_404",
     "GITHUB_HTTP_429", "GITHUB_HTTP_500", "GITHUB_HTTP_502", "GITHUB_HTTP_503",
     "PAGINATION", "REPO_IDENTITY", "ACL_SHAPE",
-    "ADDITIONAL_PRINCIPAL", "OWNER_PERMISSION", "VAULT_DRAFT", "VAULT_ASSET",
+    "ADDITIONAL_PRINCIPAL", "OWNER_PERMISSION", "VAULT_INTERNAL_REFERENCE",
+    "VAULT_INTERNAL_TAG", "VAULT_ASSET",
     "ANONYMOUS_ENDPOINT", "BROWSER_ENDPOINT", "ANONYMOUS_ACCESS",
     "ANONYMOUS_NOT_DENIED", "OUTER_IDENTITY", "ZIP_SIZE", "ZIP_INVENTORY",
     "ZIP_PATH", "ZIP_DUPLICATE", "ZIP_SPECIAL", "ZIP_EXPANSION", "ZIP_CRC",
@@ -248,16 +252,36 @@ def anonymous_asset(repo, rid, asset):
            "application/octet-stream")
     denied(browser, "application/octet-stream")
 
-def vault_asset(api, s):
-    stage("VAULT_ACL")
-    owner_only(api, VAULT, True)
-    stage("VAULT_DRAFT_METADATA")
-    release = api.json(release_path(VAULT, s["release_id"]))
-    require(release["id"] == s["release_id"] and release["draft"] is True
-            and release["tag_name"] == "" and len(release["assets"]) == 1, "VAULT_DRAFT")
+def internal_reference_asset(release, s):
+    # This is not a product release or public release authorization. The
+    # caller must first verify the exact private repository and owner ACL.
+    require(release["id"] == s["release_id"] and release["draft"] is False
+            and release["prerelease"] is True
+            and release["tag_name"] == INTERNAL_REFERENCE_TAG
+            and isinstance(release.get("published_at"), str)
+            and bool(release["published_at"]) and len(release["assets"]) == 1,
+            "VAULT_INTERNAL_REFERENCE")
     a = release["assets"][0]
     require(a["id"] == s["asset_id"] and a["name"] == s["asset_name"]
             and a["size"] == s["size"] and a["digest"] == "sha256:"+s["sha256"], "VAULT_ASSET")
+    return a
+
+def internal_reference_tag(ref):
+    require(ref["ref"] == "refs/tags/"+INTERNAL_REFERENCE_TAG
+            and ref["object"]["type"] == "commit"
+            and isinstance(ref["object"]["sha"], str)
+            and re.fullmatch(r"[a-f0-9]{40}", ref["object"]["sha"]),
+            "VAULT_INTERNAL_TAG")
+
+def vault_asset(api, s):
+    stage("VAULT_ACL")
+    owner_only(api, VAULT, True)
+    stage("VAULT_INTERNAL_REFERENCE_METADATA")
+    release = api.json(release_path(VAULT, s["release_id"]))
+    a = internal_reference_asset(release, s)
+    stage("VAULT_INTERNAL_TAG")
+    ref = api.json("repos/"+VAULT+"/git/ref/tags/"+INTERNAL_REFERENCE_TAG)
+    internal_reference_tag(ref)
     stage("VAULT_ANONYMOUS_DENIAL")
     anonymous_asset(VAULT, s["release_id"], a)
     return a
@@ -407,6 +431,28 @@ def selftest():
             self.assertEqual(github_failure_code(b"arbitrary confidential text"), "GITHUB_REQUEST")
             self.assertEqual(github_failure_code(b"gh: data (HTTP 418)"), "GITHUB_REQUEST")
             self.assertNotIn("private data", safe_failure(Refusal(github_failure_code(b"gh: private data (HTTP 403)"))))
+        def test_internal_reference_state(self):
+            s = {"release_id": 1, "asset_id": 2, "asset_name": "synthetic.zip",
+                 "size": 3, "sha256": "a"*64}
+            a = {"id": 2, "name": "synthetic.zip", "size": 3, "digest": "sha256:"+"a"*64}
+            r = {"id": 1, "draft": False, "prerelease": True,
+                 "tag_name": INTERNAL_REFERENCE_TAG, "published_at": "2026-12-12T00:00:00Z",
+                 "assets": [a]}
+            self.assertEqual(internal_reference_asset(r, s), a)
+            for k, v in (("id", 3), ("draft", True), ("prerelease", False),
+                         ("tag_name", "v2.1.0"), ("published_at", None), ("assets", [a, a])):
+                with self.assertRaises(Refusal):
+                    internal_reference_asset(dict(r, **{k: v}), s)
+            with self.assertRaises(Refusal):
+                internal_reference_asset(dict(r, assets=[dict(a, digest="sha256:"+"b"*64)]), s)
+        def test_internal_reference_tag(self):
+            ref = {"ref": "refs/tags/"+INTERNAL_REFERENCE_TAG,
+                   "object": {"type": "commit", "sha": "a"*40}}
+            internal_reference_tag(ref)
+            with self.assertRaises(Refusal):
+                internal_reference_tag(dict(ref, ref="refs/tags/v2.1.0"))
+            with self.assertRaises(Refusal):
+                internal_reference_tag(dict(ref, object={"type": "blob", "sha": "a"*40}))
         def test_private_acl(self):
             class Fake:
                 def json(self,path):

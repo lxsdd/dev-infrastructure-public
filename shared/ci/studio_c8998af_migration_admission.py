@@ -20,7 +20,8 @@ def identity(repo, ref, path, sha):
 require(git(P,"rev-parse","HEAD")==CURRENT and git(P,"rev-parse","HEAD^{tree}")==TREE,"candidate source/tree mismatch")
 require(git(P,"rev-parse",OLD+"^{tree}")=="dc81e7e617b227fc64d062a617e379962a210ac2","historic source/tree mismatch")
 require(git(P,"rev-parse",RECENT+"^{tree}")=="79b8975673cf109bd3d9e6a8eb51b76c0f1dc332","prior qualified source/tree mismatch")
-require(git(P,"rev-parse","HEAD^")==PREDECESSOR,"candidate parent mismatch")
+parent_headers=[line for line in git(P,"cat-file","-p","HEAD").split("\n\n",1)[0].splitlines() if line.startswith("parent ")]
+require(parent_headers==["parent "+PREDECESSOR],"candidate parent mismatch")
 sdk_head=git(S,"rev-parse","HEAD")
 sdk_root=git(S,"rev-parse","HEAD^{tree}")
 sdk_entry=git(S,"ls-tree","HEAD","vendor/sdk")

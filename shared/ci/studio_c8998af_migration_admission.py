@@ -55,7 +55,15 @@ for path in paths:
             fixed="    const auto stored=g_"+grid+"_grid_layout.get();\n    const std::string_view saved(stored.c_str());"
             require(prior.count(broken)==1,"unexpected predecessor lifetime expression")
             prior=prior.replace(broken,fixed,1)
-        require(prior==new,"settings source contains changes beyond the two owning-value fixes")
+        qa_start="\n#ifdef MMS_DIALOG_DISPATCH_QA\n// Runs only in the existing disposable original-foobar QA component."
+        qa_end="\n#endif\n\n"
+        require(new.count(qa_start)==1,"expected one guarded native regression")
+        start=new.index(qa_start)
+        end=new.index(qa_end,start)+len(qa_end)
+        qa=new[start:end]
+        require("void run_native_review_grid_settings_original_qa()" in qa and "pass<8" in qa and "Native review-grid read changed profile" in qa,"native migration regression identity missing")
+        require(prior==new[:start]+new[end:],"regular settings source differs beyond the two owning-value fixes")
+        print("MMS_TWO_LIFETIME_FIXES_AND_GUARDED_ORIGINAL_QA=PASS",flush=True)
 require(count==15 and cfg_count==8,"historic GUID/cfg inventory not complete")
 for path,sha in [
     ("fixtures/legacy-fileops/FileOps-Presets.txt","3de884a3d5291cd8bb9b111c0df57c4461b4872b"),

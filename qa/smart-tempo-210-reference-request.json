@@ -1,6 +1,9 @@
 {
-  "reviewed_head": "b98b50561120bc2c90a476370b621d5a5900fa5b",
+  "reviewed_head": "c272585ed9d37b9ae030781458303f769be77618",
   "script_blob": "5e0b7eb0022b796efb4e12eddf744e4eb46e7b16",
-  "workflow_blob": "02e0dc341e80afcfd530fea6b6e0b02ed45a01f6",
-  "review_run_id": 48986085193
+  "workflow_blob": "8e7d25f8ed936222ce1e3f9b2036ab5ca6e9987e",
+  "operator_blob": "d749eae77a5a84694cfb4d53532eb30dcd065660",
+  "host_blob": "a14f5ef4d9f68ead392058a8f3b863faf89b28a7",
+  "installer_blob": "a65a534fdbd799beb9f0589361355cd4f041d7c8",
+  "review_run_id": 48996665269
 }

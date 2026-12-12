@@ -1,0 +1,245 @@
+name: Studio c8998af regular candidate private delivery
+# Exact owner-authorized source. Reuse central draft-only boundary 48813364834/48813971145.
+on:
+  push:
+    branches: [qa/studio-c8998af-private-delivery-20261212]
+    paths:
+      - '.github/workflows/studio-c8998af-private-delivery.yml'
+permissions:
+  contents: read
+concurrency:
+  group: studio-c8998af-private-delivery
+  cancel-in-progress: false
+jobs:
+  settings-migration-admission:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/studio-c8998af-private-delivery-20261212' && github.actor == 'lxsdd' && github.triggering_actor == 'lxsdd' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lxsdd/music-metadata-studio
+          ref: c8998af0647adda4f94ed1576d406ac4f2bf9024
+          path: studio
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lxsdd/foobar2000_component_template
+          ref: 31a35947a7527826c2199491692802e3ce3d8bd7
+          path: sdk-reference
+          persist-credentials: false
+      - name: Verify original historical profile identities and SDK lifetime safety
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C studio fetch --no-tags --depth=1 origin 95309706b8ac4c68de5e74435a9d22bf76e1d985 7a548837923498dc4dd30a15a6efb4d57bdad197
+          python3 -I shared/ci/studio_c8998af_migration_admission.py
+  exact-regular-candidate:
+    needs: [settings-migration-admission]
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/studio-c8998af-private-delivery-20261212' && github.actor == 'lxsdd' && github.triggering_actor == 'lxsdd' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lxsdd/music-metadata-studio
+          ref: c8998af0647adda4f94ed1576d406ac4f2bf9024
+          persist-credentials: false
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+      - name: Check exact immutable original source and package procedure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD).Trim() -cne 'c8998af0647adda4f94ed1576d406ac4f2bf9024' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '76637b3c445a661a6e7901ccd5c0ea3d2863baf1') { throw 'Exact source/tree mismatch' }
+          if ((git rev-parse 'HEAD:.github/workflows/foobar.yml').Trim() -cne '1846bb0ef517e727ede33dad3c1b365684b0bb06') { throw 'Original workflow mismatch' }
+          foreach ($n in @('GH_TOKEN','GITHUB_TOKEN','FB2K_DISCOGS_QA_TOKEN','CL','_CL_')) { if ([Environment]::GetEnvironmentVariable($n,'Process')) { throw 'Unexpected credential or compiler override' } }
+      - name: Build exact regular component archive and verify members
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: c8998af0647adda4f94ed1576d406ac4f2bf9024
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = $env:EXPECTED_SOURCE_SHA
+          if ($sha -cnotmatch '^[a-f0-9]{40}$' -or (git rev-parse HEAD) -cne $sha) { throw 'Exact source checkout required' }
+          $root = Join-Path $PWD 'out/regular-package-qa'
+          if (Test-Path -LiteralPath $root) { throw 'Fresh output required' }
+          & ./scripts/local-acceptance-build.ps1 -SourceSha $sha -OutputDirectory $root
+          $output = Join-Path $root ('MMS-local-' + $sha)
+          $manifest = Get-Content -LiteralPath (Join-Path $output 'BUILD-MANIFEST.txt') -Raw
+          foreach ($proof in @("commit=$sha",'write_mode=readonly','analysis_only=true','physical_tags_write_enabled=false','external_cue_write_enabled=false','embedded_cue_write_enabled=false','file_operations_write_enabled=false','archive_dll_readback=PASS','status=PASS')) {
+            if ($proof -cnotin ($manifest -split '\r?\n')) { throw "Missing exact package proof: $proof" }
+          }
+          $packages = @(Get-ChildItem -LiteralPath $output -Filter '*.fb2k-component' -File)
+          if ($packages.Count -ne 1) { throw 'Expected one regular component' }
+          $package = $packages[0].FullName
+          $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("component_sha256=$hash" -cnotin ($manifest -split '\r?\n')) { throw 'Package hash mismatch' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $extracted = Join-Path $root 'host-input'
+          [IO.Compression.ZipFile]::ExtractToDirectory($package,$extracted)
+          foreach ($entry in @(@{Path='foo_music_metadata_studio.dll';Key='root_dll_sha256'},@{Path='x64/foo_music_metadata_studio.dll';Key='x64_dll_sha256'})) {
+            $dllHash = (Get-FileHash -LiteralPath (Join-Path $extracted $entry.Path) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (($entry.Key+'='+$dllHash) -cnotin ($manifest -split '\r?\n')) { throw 'Extracted host input differs from package receipt' }
+          }
+      - name: Load regular packaged Win32 DLL in foobar
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@31930d4fca571f449f2c57044bea5ba2e01f0ca7
+        with:
+          architecture: Win32
+          component-dll: out/regular-package-qa/host-input/foo_music_metadata_studio.dll
+          context-command: 'Music Metadata Studio/Prepare Tracks (Preview)...'
+          expected-window-title: 'Music Metadata Studio - Prepare Tracks (Read-only)'
+          required-control-ids: '270,273,271,291,292,293,294,299,303,304,305'
+      - name: Load regular packaged x64 DLL in foobar
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@31930d4fca571f449f2c57044bea5ba2e01f0ca7
+        with:
+          architecture: x64
+          component-dll: out/regular-package-qa/host-input/x64/foo_music_metadata_studio.dll
+          context-command: 'Music Metadata Studio/Prepare Tracks (Preview)...'
+          expected-window-title: 'Music Metadata Studio - Prepare Tracks (Read-only)'
+          required-control-ids: '270,273,271,291,292,293,294,299,303,304,305'
+      - name: Verify retained package identity after both host loads
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: c8998af0647adda4f94ed1576d406ac4f2bf9024
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $PWD ('out/regular-package-qa/MMS-local-' + $env:EXPECTED_SOURCE_SHA)
+          $packages = @(Get-ChildItem -LiteralPath $output -Filter '*.fb2k-component' -File)
+          if ($packages.Count -ne 1) { throw 'Package missing after host QA' }
+          $manifest = Get-Content -LiteralPath (Join-Path $output 'BUILD-MANIFEST.txt') -Raw
+          $hash = (Get-FileHash -LiteralPath $packages[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("component_sha256=$hash" -cnotin ($manifest -split '\r?\n')) { throw 'Retained package changed' }
+          Write-Host "REGULAR_PACKAGE_HOST_READBACK=PASS SHA256=$hash SOURCE=$env:EXPECTED_SOURCE_SHA; no delivery"
+      - name: Reverify draft-only ACL and deliver the exact qualified retained combined package privately
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          @'
+          import hashlib, json, os, pathlib, re, struct, subprocess, urllib.request, urllib.error, zipfile
+          repo="lxsdd/dev-infrastructure-public"
+          prefix="repos/"+repo
+          sha="c8998af0647adda4f94ed1576d406ac4f2bf9024"
+          tree="76637b3c445a661a6e7901ccd5c0ea3d2863baf1"
+          tag_prefix="studio-private-c8998af-"
+          tag=tag_prefix+os.environ["GITHUB_RUN_ID"]
+          root=pathlib.Path("out/regular-package-qa")/("MMS-local-"+sha)
+          def require(ok,message):
+              if not ok: raise RuntimeError(message)
+          def gh(*args,binary=False):
+              result=subprocess.run(["gh",*args],capture_output=True,check=False,timeout=120)
+              require(result.returncode==0,"GitHub request refused")
+              return result.stdout if binary else result.stdout.decode("utf-8")
+          def api(path):
+              return json.loads(gh("api",path))
+          def pages(path):
+              obj=json.loads(gh("api","--paginate","--slurp",path))
+              require(isinstance(obj,list) and all(isinstance(p,list) for p in obj),"invalid paginated inventory")
+              return [u for p in obj for u in p]
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          def denied(url,accept):
+              req=urllib.request.Request(url,headers={"Accept":accept,"User-Agent":"private-delivery-boundary"})
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(req,timeout=20):
+                      raise RuntimeError("anonymous access not denied")
+              except urllib.error.HTTPError as e:
+                  require(e.code in (401,403,404),"anonymous response not definitive denial")
+          def acl():
+              meta=api(prefix)
+              require(meta["owner"]["login"]=="lxsdd" and meta["full_name"]==repo and not meta["private"],"unexpected delivery repository")
+              writers=[u["login"] for u in pages(prefix+"/collaborators?affiliation=all&per_page=100") if any(u.get("permissions",{}).get(k) is True for k in ("push","maintain","admin"))]
+              require(all(u=="lxsdd" for u in writers),"additional write principals")
+              require(api(prefix+"/collaborators/lxsdd/permission")["permission"]=="admin","owner authorization not confirmed")
+          def no_tag():
+              require(not api(prefix+"/git/matching-refs/tags/"+tag),"unexpected public tag")
+          def digest(b):
+              return hashlib.sha256(b).hexdigest()
+          def machine(b):
+              require(len(b)>64 and b[:2]==b"MZ","invalid PE")
+              off=struct.unpack_from("<I",b,60)[0]
+              require(off+6<=len(b) and b[off:off+4]==b"PE\0\0","invalid PE signature")
+              return struct.unpack_from("<H",b,off+4)[0]
+          files=list(root.glob("*.fb2k-component"))
+          require(len(files)==1 and re.fullmatch(r"foo_music_metadata_studio-[A-Za-z0-9.-]+\.fb2k-component",files[0].name),"wrong package inventory")
+          file=files[0]
+          raw=file.read_bytes()
+          sha256=digest(raw)
+          manifest={}
+          for line in (root/"BUILD-MANIFEST.txt").read_text(encoding="utf-8-sig").splitlines():
+              k,v=line.split("=",1)
+              require(k not in manifest,"duplicate manifest key")
+              manifest[k]=v
+          for k,v in {"commit":sha,"write_mode":"readonly","analysis_only":"true","physical_tags_write_enabled":"false",
+                      "external_cue_write_enabled":"false","embedded_cue_write_enabled":"false","file_operations_write_enabled":"false",
+                      "archive_dll_readback":"PASS","status":"PASS","component_sha256":sha256}.items():
+              require(manifest.get(k)==v,"retained manifest mismatch")
+          require((root/"SHA256SUMS.txt").read_text(encoding="ascii").strip()==sha256+"  "+file.name,"sidecar mismatch")
+          def archive_check(data):
+              import io
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  require(z.testzip() is None,"archive CRC failed")
+                  require({n.replace("\\","/") for n in z.namelist() if not n.endswith("/")}==
+                          {"foo_music_metadata_studio.dll","x64/foo_music_metadata_studio.dll"},"archive inventory mismatch")
+                  for member,key,mach in [("foo_music_metadata_studio.dll","root_dll_sha256",0x14c),("x64/foo_music_metadata_studio.dll","x64_dll_sha256",0x8664)]:
+                      b=z.read(member)
+                      require(digest(b)==manifest[key] and machine(b)==mach,"DLL hash/PE mismatch")
+          archive_check(raw)
+          acl()
+          require(not any(x["tag_name"].startswith(tag_prefix) for x in pages(prefix+"/releases?per_page=100")),"existing candidate draft; no duplicate delivery")
+          row={"source_sha":sha,"source_tree":tree,"package":file.name,"package_sha256":sha256,"size":len(raw),
+               "win32_dll_sha256":manifest["root_dll_sha256"],"x64_dll_sha256":manifest["x64_dll_sha256"],
+               "write_mode":"readonly","host_package_identity":"PASS","migration_scope":"original source and schema admission; owner profile not installed",
+               "prior_qualification_runs":[48985464921,48985464986],"transport_reference_run":48813971145,
+               "delivery_run":os.environ["GITHUB_RUN_ID"]}
+          body="PRIVATE OWNER CANDIDATE ONLY — never publish. Exact Music Metadata Studio + Precision CUE regular read-only package.\n"+json.dumps(row,indent=2,sort_keys=True)
+          release_id=None
+          success=False
+          try:
+              created=json.loads(gh("api","--method","POST",prefix+"/releases","-f","tag_name="+tag,"-f","target_commitish="+os.environ["GITHUB_SHA"],"-f","name=Music Metadata Studio PRIVATE candidate (do not publish)","-f","body="+body,"-F","draft=true","-F","prerelease=false"))
+              release_id=created["id"]
+              current=api(prefix+"/releases/"+str(release_id))
+              require(current["draft"] is True and current["tag_name"]==tag and not current["assets"],"draft admission failed")
+              no_tag()
+              denied("https://api.github.com/"+prefix+"/releases/"+str(release_id),"application/vnd.github+json")
+              acl()
+              url=current["upload_url"].split("{",1)[0]+"?name="+file.name
+              require(url=="https://uploads.github.com/"+prefix+"/releases/"+str(release_id)+"/assets?name="+file.name,"unexpected upload endpoint")
+              asset=json.loads(gh("api","--method","POST",url,"-H","Content-Type: application/octet-stream","--input",str(file)))
+              aid=asset["id"]
+              require(asset["name"]==file.name and asset["size"]==len(raw) and asset.get("digest")=="sha256:"+sha256,"uploaded metadata mismatch")
+              downloaded=gh("api",prefix+"/releases/assets/"+str(aid),"-H","Accept: application/octet-stream",binary=True)
+              require(downloaded==raw and digest(downloaded)==sha256,"authenticated private download mismatch")
+              archive_check(downloaded)
+              denied("https://api.github.com/"+prefix+"/releases/assets/"+str(aid),"application/octet-stream")
+              browser=asset["browser_download_url"]
+              require(browser.startswith("https://github.com/"+repo+"/releases/download/"),"unexpected browser asset URL")
+              denied(browser,"application/octet-stream")
+              current=api(prefix+"/releases/"+str(release_id))
+              require(current["draft"] is True and not current.get("published_at") and len(current["assets"])==1 and current["assets"][0]["id"]==aid,"final draft inventory mismatch")
+              no_tag()
+              acl()
+              denied("https://api.github.com/"+prefix+"/releases/"+str(release_id),"application/vnd.github+json")
+              success=True
+              print("MMS_PRIVATE_DRAFT_DELIVERY=PASS; ANONYMOUS_DENIAL=PASS; NO_PUBLIC_TAG=PASS",flush=True)
+          finally:
+              if release_id is not None and not success:
+                  gh("api","--method","DELETE",prefix+"/releases/"+str(release_id))
+                  require(not any(x["id"]==release_id for x in pages(prefix+"/releases?per_page=100")),"failed delivery draft cleanup not proven")
+          '@ | python -
+          if($LASTEXITCODE -ne 0){throw 'Private draft transfer failed'}
+      - name: Remove temporary retained candidate bytes
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $PWD 'out/regular-package-qa'
+          if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}
+          if(Test-Path -LiteralPath $root){throw 'Temporary package cleanup failed'}
+          Write-Host 'MMS_TEMP_CANDIDATE_CLEANUP=PASS'

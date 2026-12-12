@@ -67,6 +67,33 @@ public static class R6NativeWindow {
   IntPtr b=Marshal.AllocHGlobal(checked((int)(len+1)*2));
   try {IntPtr r;if(SendMessageTimeoutW(h,0x000D,new IntPtr(len+1),b,2,5000,out r)==IntPtr.Zero)throw new InvalidOperationException("native text read");return Marshal.PtrToStringUni(b,checked((int)r.ToInt64()));}finally{Marshal.FreeHGlobal(b);}
  }
+ // Standard TreeView messages operate only on opaque control-owned item
+ // handles. No remote memory access, injection, or configuration writes.
+ static IntPtr ControlMessage(IntPtr h,uint pid,uint message,IntPtr w,IntPtr l){
+  uint owner;GetWindowThreadProcessId(h,out owner);
+  if(owner!=pid||!IsWindowVisible(h)||!IsWindowEnabled(h))throw new InvalidOperationException("unexpected native control owner");
+  IntPtr r;if(SendMessageTimeoutW(h,message,w,l,2,5000,out r)==IntPtr.Zero)throw new InvalidOperationException("native control message timeout");
+  return r;
+ }
+ public static IntPtr TreeItem(IntPtr h,uint pid,int relation,IntPtr item){
+  if(Class(h)!="SysTreeView32")throw new InvalidOperationException("not a native tree");
+  return ControlMessage(h,pid,0x110A,new IntPtr(relation),item);
+ }
+ public static bool TreeSelect(IntPtr h,uint pid,IntPtr item){
+  if(Class(h)!="SysTreeView32"||item==IntPtr.Zero)return false;
+  ControlMessage(h,pid,0x110B,new IntPtr(9),item);
+  return TreeItem(h,pid,9,IntPtr.Zero)==item;
+ }
+ public static void TreeExpand(IntPtr h,uint pid,IntPtr item){
+  if(Class(h)!="SysTreeView32"||item==IntPtr.Zero)throw new InvalidOperationException("not a native tree item");
+  ControlMessage(h,pid,0x1102,new IntPtr(2),item);
+ }
+ public static void TabArrow(IntPtr h,uint pid,bool right){
+  if(!Class(h).EndsWith("SysTabControl32",StringComparison.Ordinal))throw new InvalidOperationException("not a native tab");
+  var key=new IntPtr(right?0x27:0x25);
+  ControlMessage(h,pid,0x0100,key,new IntPtr(1));
+  ControlMessage(h,pid,0x0101,key,new IntPtr(unchecked((int)0xC0000001)));
+ }
  public static bool Click(IntPtr h){IntPtr r;return IsWindowVisible(h)&&IsWindowEnabled(h)&&SendMessageTimeoutW(h,0x00F5,IntPtr.Zero,IntPtr.Zero,2,5000,out r)!=IntPtr.Zero;}
  public static bool Close(IntPtr h){IntPtr r;return SendMessageTimeoutW(h,0x0010,IntPtr.Zero,IntPtr.Zero,2,5000,out r)!=IntPtr.Zero;}
 }
@@ -163,39 +190,55 @@ function Find-Preferences([uint32]$id,[int]$seconds){
  }while([DateTime]::UtcNow -lt $until)
  return [IntPtr]::Zero
 }
-function Select-TempoTree([IntPtr]$w){
- # UIA may not expose descendants of collapsed branches. Expand real tree
- # nodes only, never click settings, write buttons or unrelated dialog controls.
+function Select-TempoTree([IntPtr]$w,[uint32]$id){
+ # The actual Win32 dialog has a SysTreeView32 with no UIA TreeItems.
+ # Navigate its standard opaque handles, identify the Tools page by its
+ # observed window title, then select only its genuine Smart Tempo child.
  $tree=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -ceq 'SysTreeView32'})
  if($tree.Count -ne 1){throw 'Original preferences tree ambiguous'}
- $el=[System.Windows.Automation.AutomationElement]::FromHandle($tree[0])
- $kind=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TreeItem)
- for($pass=0;$pass -lt 12;$pass++){
-  $nodes=$el.FindAll([System.Windows.Automation.TreeScope]::Descendants,$kind)
-  if($nodes.Count -gt 500){throw 'Original preferences tree exceeds bound'}
-  $inventory=@(foreach($node in $nodes){$node.Current.Name})
-  Save-Json $inventory (Join-Path $Evidence 'preferences-tree.json')
-  $matched=@($nodes|Where-Object{$_.Current.Name -ceq 'Smart Tempo'})
-  if($matched.Count -gt 1){throw 'Ambiguous Smart Tempo settings page'}
-  if($matched.Count -eq 1){
-   $pat=$matched[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-   $pat.Select()
-   Start-Sleep -Milliseconds 750
-   if(-not $pat.Current.IsSelected){throw 'Smart Tempo tree selection not verified'}
-   return
-  }
-  $expanded=$false
-  foreach($node in $nodes){
-   $pat=$null
-   if($node.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pat) -and $pat.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed){
-    $pat.Expand()
-    $expanded=$true
-   }
-  }
-  if(-not $expanded){break}
-  Start-Sleep -Milliseconds 500
+ $h=$tree[0]
+ $inventory=[Collections.Generic.List[object]]::new()
+ $seen=[Collections.Generic.HashSet[IntPtr]]::new()
+ $item=[R6NativeWindow]::TreeItem($h,$id,0,[IntPtr]::Zero)
+ $tools=[IntPtr]::Zero
+ while($item -ne [IntPtr]::Zero){
+  if(-not $seen.Add($item) -or $seen.Count -gt 100){throw 'Native root traversal bound'}
+  if(-not [R6NativeWindow]::TreeSelect($h,$id,$item)){throw 'Native root selection failed'}
+  Start-Sleep -Milliseconds 250
+  $title=[R6NativeWindow]::Title($w)
+  $inventory.Add(@{level=0;title=$title})
+  Save-Json @($inventory.ToArray()) (Join-Path $Evidence 'preferences-tree.json')
+  if($title -ceq 'Preferences: Tools'){$tools=$item;break}
+  $item=[R6NativeWindow]::TreeItem($h,$id,1,$item)
  }
- throw 'Smart Tempo page absent from expanded original preferences tree'
+ if($tools -eq [IntPtr]::Zero){throw 'Native Tools page not observed'}
+ [R6NativeWindow]::TreeExpand($h,$id,$tools)
+ $item=[R6NativeWindow]::TreeItem($h,$id,4,$tools)
+ while($item -ne [IntPtr]::Zero){
+  if(-not $seen.Add($item) -or $seen.Count -gt 200){throw 'Native Tools traversal bound'}
+  if(-not [R6NativeWindow]::TreeSelect($h,$id,$item)){throw 'Native Tools child selection failed'}
+  Start-Sleep -Milliseconds 300
+  $title=[R6NativeWindow]::Title($w)
+  $inventory.Add(@{level=1;title=$title})
+  Save-Json @($inventory.ToArray()) (Join-Path $Evidence 'preferences-tree.json')
+  if($title -ceq 'Preferences: Smart Tempo'){return}
+  $item=[R6NativeWindow]::TreeItem($h,$id,1,$item)
+ }
+ throw 'Smart Tempo page absent from native Tools children'
+}
+function Select-TempoTab([IntPtr]$w,[uint32]$id,[int]$index){
+ if([R6NativeWindow]::Title($w) -cne 'Preferences: Smart Tempo'){throw 'Unexpected preferences page'}
+ $tabs=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -match '^(?:ATL:)?SysTabControl32$'})
+ if($tabs.Count -ne 1 -or [R6NativeWindow]::Number($tabs[0],0x1304) -ne 3){throw 'Original three settings tabs not observed'}
+ $h=$tabs[0]
+ for($i=0;$i -lt 3;$i++){
+  $current=[R6NativeWindow]::Number($h,0x130B)
+  if($current -eq $index){return}
+  if($current -lt 0 -or $current -gt 2){throw 'Invalid native tab selection'}
+  [R6NativeWindow]::TabArrow($h,$id,($current -lt $index))
+  Start-Sleep -Milliseconds 350
+ }
+ if([R6NativeWindow]::Number($h,0x130B) -ne $index){throw 'Native settings tab selection failed'}
 }
 function Get-Settings([uint32]$id){
  # Use the actual host's full File/Preferences menu command. Prefer a
@@ -217,17 +260,17 @@ function Get-Settings([uint32]$id){
   $w=Find-Preferences $id 15
  }
  if($w -eq [IntPtr]::Zero){throw 'Original preferences dialog not observed via full menu, leaf or native shortcut'}
- Select-TempoTree $w
+ Select-TempoTree $w $id
  $tabs=@()
- $tagging=Select-UIA $w 'Tagging' ([System.Windows.Automation.ControlType]::TabItem)
+ Select-TempoTab $w $id 0
  $auto=@(Button $w '^(?:Write tags automatically|Automatically write tags|Automatically update BPM tags)$')
  if($auto.Count -ne 1 -or [R6NativeWindow]::Number($auto[0],0x00F0) -ne 0){throw 'Original automatic tag writing is not observably OFF'}
  $tabs+= [ordered]@{page='Tagging';controls=@(Read-Controls $w)}
- foreach($name in @('Algorithm','Genre Rules')){
-  if(Select-UIA $w $name ([System.Windows.Automation.ControlType]::TabItem)){
-   $tabs+= [ordered]@{page=$name;controls=@(Read-Controls $w)}
-  }elseif($tagging){throw 'Original settings tab not observed'}
- }
+ Select-TempoTab $w $id 1
+ $tabs+= [ordered]@{page='Algorithm';controls=@(Read-Controls $w)}
+ Select-TempoTab $w $id 2
+ $tabs+= [ordered]@{page='Genre Rules';controls=@(Read-Controls $w)}
+ if(($tabs[0].controls|ConvertTo-Json -Depth 8 -Compress) -ceq ($tabs[1].controls|ConvertTo-Json -Depth 8 -Compress) -or ($tabs[1].controls|ConvertTo-Json -Depth 8 -Compress) -ceq ($tabs[2].controls|ConvertTo-Json -Depth 8 -Compress)){throw 'Native settings pages did not change'}
  $cancel=@(Button $w '^Cancel$')
  if($cancel.Count -ne 1 -or -not [R6NativeWindow]::Click($cancel[0])){throw 'Preferences cancel not available'}
  return [ordered]@{auto_write=$false;pages=$tabs}

@@ -312,6 +312,55 @@ def deliver():
             api.raw("--method","DELETE",t.release_path(t.DEST,rid))
             need(not any(x["id"]==rid for x in api.pages(prefix+"/releases?per_page=100")),"failed draft cleanup")
         raise
+def diagnose():
+    # Recover the actual failure from the existing confidential receipt only.
+    # No new native execution, original intake, public log content, or transport test.
+    import tempfile
+    request=load(HERE.parents[1]/"qa"/"smart-tempo-210-reference-request.json")
+    previous=str(request.get("diagnostic_run_id",""))
+    need(re.fullmatch(r"[0-9]+",previous) is not None,"diagnostic run identity")
+    with tempfile.TemporaryDirectory(prefix="r6-diagnosis-") as tmp:
+        api=t.GitHub(os.environ.get("ST_R6_RETURN_TOKEN"),pathlib.Path(tmp))
+        prefix="repos/"+t.DEST
+        t.owner_only(api,t.DEST,False)
+        run=api.json(prefix+"/actions/runs/"+previous)
+        need(run["status"]=="completed" and run["conclusion"]=="failure" and run["head_branch"]=="qa/smart-tempo-210-r6-reference","failed native run identity")
+        tag="smart-tempo-r6-native-"+previous
+        releases=[r for r in api.pages(prefix+"/releases?per_page=100") if r["tag_name"]==tag]
+        need(len(releases)==1,"diagnostic draft inventory")
+        r=api.json(t.release_path(t.DEST,releases[0]["id"]))
+        need(r["draft"] is True and not r.get("published_at") and len(r["assets"])==1,"diagnostic draft admission")
+        heading,raw=r["body"].split("\n",1)
+        need(heading=="PRIVATE OWNER ONLY — never publish.","diagnostic scope")
+        summary=json.loads(raw,object_pairs_hook=t.unique_object)
+        need(summary["status"]=="NATIVE_EXECUTION_INCOMPLETE" and summary["run_id"]==previous and summary["source_commit"]==run["head_sha"],"diagnostic receipt binding")
+        a=r["assets"][0]
+        need(a["name"]=="reference-native-results.zip" and a["size"]==summary["archive_size"] and a["digest"]=="sha256:"+summary["archive_sha256"],"diagnostic asset binding")
+        data=api.asset(t.DEST,a["id"])
+        need(len(data)==a["size"] and t.digest(data)==summary["archive_sha256"],"diagnostic bytes")
+        t.anonymous_asset(t.DEST,r["id"],a)
+        with t.safe_zip(data) as z:
+            names=z.namelist()
+            err=z.read("private-execution-error.txt").decode("utf-8-sig")
+            # Execution ran without credentials, using only synthetic inputs.
+            # Persist the existing traceback and a bounded tail of its failing
+            # command log in the private draft metadata, not the public logs.
+            trace=err[-5000:]
+            logs=[n for n in names if n.endswith(".log") and not n.endswith("console.log") and not n.endswith("bulk-console.log")]
+            match=re.search(r"actual subprocess failed: ([A-Za-z0-9.-]+\.log)",err)
+            selected=[n for n in logs if match and pathlib.PurePosixPath(n).name==match.group(1)]
+            if not selected:
+                selected=logs[-2:]
+            tails={n:z.read(n).decode("utf-8-sig",errors="replace")[-3500:] for n in selected[-2:]}
+            diag={"run_id":previous,"traceback":trace,"command_log_tails":tails,"evidence_sha256":t.digest(data)}
+        summary["failure_diagnosis"]=diag
+        body=heading+"\n"+json.dumps(summary,sort_keys=True,indent=2)
+        updated=api.json(t.release_path(t.DEST,r["id"]),"--method","PATCH","-f","body="+body)
+        need(updated["draft"] is True and updated["body"]==body and len(updated["assets"])==1 and updated["assets"][0]["id"]==a["id"],"diagnostic metadata readback")
+        t.anonymous_asset(t.DEST,r["id"],a)
+        t.owner_only(api,t.DEST,False)
+        print("R6_NATIVE_PRIOR_FAILURE_DIAGNOSIS_AVAILABLE=PASS",flush=True)
+
 def cleanup():
     if not ROOT.exists(): return
     command(["pwsh","-NoProfile","-NonInteractive","-File",HOST,"-Root",ROOT,
@@ -321,11 +370,11 @@ def cleanup():
     print("R6_NATIVE_TEMP_CLEANUP=PASS",flush=True)
 if __name__=="__main__":
     try:
-        modes={"intake":intake,"execute":execute,"return":deliver,"cleanup":cleanup}
+        modes={"diagnose":diagnose,"intake":intake,"execute":execute,"return":deliver,"cleanup":cleanup}
         need(len(sys.argv)==2 and sys.argv[1] in modes,"mode")
         modes[sys.argv[1]]()
     except Exception as e:
         # No raw response, log, path, archive content, or secret in public logs.
-        print("R6_NATIVE_STAGE_FAILED="+(sys.argv[1] if len(sys.argv)==2 and sys.argv[1] in ("intake","execute","return","cleanup") else "unknown"),file=sys.stderr)
+        print("R6_NATIVE_STAGE_FAILED="+(sys.argv[1] if len(sys.argv)==2 and sys.argv[1] in ("diagnose","intake","execute","return","cleanup") else "unknown"),file=sys.stderr)
         if isinstance(e,t.Refusal): print(t.safe_failure(e),file=sys.stderr)
         sys.exit(1)

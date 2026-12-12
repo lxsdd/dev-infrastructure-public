@@ -54,6 +54,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
       - name: Verify reviewed parent, marker-only change and successful secret-free review
+        id: request
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,6 +86,40 @@ jobs:
           if ($testJobs.Count -ne 1 -or $testJobs[0].conclusion -cne 'success' -or $protectedJobs.Count -ne 1 -or $protectedJobs[0].conclusion -cne 'skipped') { throw 'Secret-free job boundary mismatch' }
           $artifactsRaw = & gh api "repos/lxsdd/dev-infrastructure-public/actions/runs/$reviewId/artifacts" 2>$null
           if ($LASTEXITCODE -ne 0 -or ($artifactsRaw | ConvertFrom-Json).total_count -ne 0) { throw 'Review artifacts are not empty' }
+          $diagnose = $request.PSObject.Properties.Name -contains 'diagnostic_run_id'
+          if ($diagnose -and ([string]$request.diagnostic_run_id -cnotmatch '^[0-9]+
+      - name: Read prior native failure evidence into its confidential receipt
+        if: steps.request.outputs.diagnose == 'true'
+        shell: pwsh
+        env:
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py diagnose
+      - name: Admit existing authenticated original archive for actual execution
+        if: steps.request.outputs.diagnose == 'false'
+        id: intake
+        shell: pwsh
+        env:
+          ST_R6_VAULT_TOKEN: ${{ secrets.SMART_TEMPO_R6_VAULT_READ }}
+          ST_R6_SPEC: ${{ secrets.SMART_TEMPO_R6_REFERENCE_SPEC }}
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py intake
+      - name: Execute actual isolated Win32 and x64 pilot then original 800-case R6 protocol
+        if: steps.intake.outcome == 'success'
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py execute
+      - name: Return actual native evidence through the existing confidential draft boundary
+        if: always() && steps.intake.outcome == 'success'
+        shell: pwsh
+        env:
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py return
+      - name: Remove original input, isolated hosts and temporary result bytes
+        if: always()
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py cleanup
+# No public data, Actions artifacts, caches, tags, product writes or retries.
+)) { throw 'Diagnostic run ID invalid' }
+          if ($diagnose) { 'diagnose=true' >> $env:GITHUB_OUTPUT } else { 'diagnose=false' >> $env:GITHUB_OUTPUT }
           Write-Host 'R6_REVIEWED_SOURCE_ADMISSION=PASS'
       - name: Admit existing authenticated original archive for actual execution
         id: intake

@@ -2,10 +2,11 @@
 import pathlib, re, subprocess, sys
 P = pathlib.Path("studio")
 S = pathlib.Path("sdk-reference")
-CURRENT = "c8998af0647adda4f94ed1576d406ac4f2bf9024"
-TREE = "76637b3c445a661a6e7901ccd5c0ea3d2863baf1"
+CURRENT = "a0f91675a22481ee6d7a5cee7abf1720f3b57899"
+TREE = "a5167b11b5384e4f3e891b75878fec75a7fa7856"
 OLD = "95309706b8ac4c68de5e74435a9d22bf76e1d985"
 RECENT = "7a548837923498dc4dd30a15a6efb4d57bdad197"
+PREDECESSOR = "c8998af0647adda4f94ed1576d406ac4f2bf9024"
 SDK = "31a35947a7527826c2199491692802e3d8bd7"
 def require(ok, message):
     if not ok:
@@ -19,7 +20,14 @@ def identity(repo, ref, path, sha):
 require(git(P,"rev-parse","HEAD")==CURRENT and git(P,"rev-parse","HEAD^{tree}")==TREE,"candidate source/tree mismatch")
 require(git(P,"rev-parse",OLD+"^{tree}")=="dc81e7e617b227fc64d062a617e379962a210ac2","historic source/tree mismatch")
 require(git(P,"rev-parse",RECENT+"^{tree}")=="79b8975673cf109bd3d9e6a8eb51b76c0f1dc332","prior qualified source/tree mismatch")
-require(git(S,"rev-parse","HEAD")==SDK and git(S,"rev-parse","HEAD:vendor/sdk")=="2ba8caeb73f72633ad7f60ee5f72ed8074a0eb17","SDK commit/tree mismatch")
+require(git(P,"rev-parse","HEAD^")==PREDECESSOR,"candidate parent mismatch")
+sdk_head=git(S,"rev-parse","HEAD")
+sdk_root=git(S,"rev-parse","HEAD^{tree}")
+sdk_entry=git(S,"ls-tree","HEAD","vendor/sdk")
+sdk_tree=git(S,"rev-parse","HEAD:vendor/sdk")
+print("MMS_SDK_IDENTITY HEAD="+sdk_head+" ROOT="+sdk_root+" ENTRY="+sdk_entry+" TREE="+sdk_tree,flush=True)
+require(sdk_head==SDK and sdk_root=="bf1960136fe51efdb6f051150aabd960f0d0b29c","SDK commit/root mismatch")
+require(sdk_entry=="040000 tree 2ba8caeb73f72633ad7f60ee5f72ed8074a0eb17\tvendor/sdk" and sdk_tree=="2ba8caeb73f72633ad7f60ee5f72ed8074a0eb17","SDK vendor tree mismatch")
 paths=["src/foobar/guid.h","src/foobar/menu_settings.cpp","src/foobar/menu_preferences.cpp","src/foobar/batch_table_settings.cpp"]
 def guids(text):
     return {name:re.sub(r"\s+","",value).lower() for name,value in re.findall(r"\bGUID\s+(\w+)\s*=\s*\{(.*?)\};",text,re.S)}
@@ -35,7 +43,18 @@ for path in paths:
     old_cfg=cfg(old); new_cfg=cfg(new)
     require(all(new_cfg.get(k)==v for k,v in old_cfg.items()),"historic cfg binding changed: "+path)
     count+=len(old_guids); cfg_count+=len(old_cfg)
-    require(git(P,"rev-parse",RECENT+":"+path)==git(P,"rev-parse",CURRENT+":"+path),"recent qualified settings source changed: "+path)
+    if path != paths[-1]:
+        require(git(P,"rev-parse",RECENT+":"+path)==git(P,"rev-parse",CURRENT+":"+path),"recent qualified settings source changed: "+path)
+    else:
+        identity(P,RECENT,path,"1f781a34a3e9bb991f38c5ec56da21dd1ce6ba2b")
+        identity(P,CURRENT,path,"5a6f79944e12ce246a660b00056ecf27b30f5e60")
+        prior=original(P,RECENT,path)
+        for grid in ("track","detail"):
+            broken="    const std::string_view saved=g_"+grid+"_grid_layout.get().c_str();"
+            fixed="    const auto stored=g_"+grid+"_grid_layout.get();\n    const std::string_view saved(stored.c_str());"
+            require(prior.count(broken)==1,"unexpected predecessor lifetime expression")
+            prior=prior.replace(broken,fixed,1)
+        require(prior==new,"settings source contains changes beyond the two owning-value fixes")
 require(count==15 and cfg_count==8,"historic GUID/cfg inventory not complete")
 for path,sha in [
     ("fixtures/legacy-fileops/FileOps-Presets.txt","3de884a3d5291cd8bb9b111c0df57c4461b4872b"),
@@ -52,7 +71,7 @@ for path in ["include/djmeta/table_layout.h","src/core/table_layout.cpp","includ
              "tests/preview_window_geometry_tests.cpp"]:
     require(git(P,"rev-parse",RECENT+":"+path)==git(P,"rev-parse",CURRENT+":"+path),"previous qualified schema or original regression changed: "+path)
 old_batch=original(P,OLD,paths[-1]); new_batch=original(P,CURRENT,paths[-1])
-identity(P,CURRENT,paths[-1],"1f781a34a3e9bb991f38c5ec56da21dd1ce6ba2b")
+identity(P,CURRENT,paths[-1],"5a6f79944e12ce246a660b00056ecf27b30f5e60")
 for seed in ("v1|0,1,2,3|150,48,48,48|15|0|0","v1|0,1,2,3,4|80,105,105,60,75|31|0|0"):
     require(seed in old_batch and ('if(saved=="'+seed+'")') in new_batch,"original default migration seed missing")
 print("MMS_HISTORIC_SETTINGS_IDENTITY=PASS GUIDS="+str(count)+" CFG_BINDINGS="+str(cfg_count),flush=True)

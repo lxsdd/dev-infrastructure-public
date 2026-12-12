@@ -1,4 +1,4 @@
-name: Studio c8998af original settings migration admission
+name: Studio R2-017 regular candidate private delivery
 # Exact owner-authorized source. Reuse central draft-only boundary 48813364834/48813971145.
 on:
   push:
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: lxsdd/music-metadata-studio
-          ref: c8998af0647adda4f94ed1576d406ac4f2bf9024
+          ref: a0f91675a22481ee6d7a5cee7abf1720f3b57899
           path: studio
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -37,6 +37,112 @@ jobs:
           set -euo pipefail
           git -C studio fetch --no-tags --depth=1 origin 95309706b8ac4c68de5e74435a9d22bf76e1d985 7a548837923498dc4dd30a15a6efb4d57bdad197
           python3 -I shared/ci/studio_c8998af_migration_admission.py
-# Candidate build and transfer deliberately withheld for the confirmed
-# lifetime defect in the exact requested source; previous delivery job
-# and original helper preserved in the preceding commit for a reviewed fix.
+  exact-regular-candidate:
+    needs: [settings-migration-admission]
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/studio-c8998af-private-delivery-20261212' && github.actor == 'lxsdd' && github.triggering_actor == 'lxsdd' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: lxsdd/music-metadata-studio
+          ref: a0f91675a22481ee6d7a5cee7abf1720f3b57899
+          persist-credentials: false
+      - name: Locate runner-installed Visual Studio MSBuild
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if(-not (Test-Path -LiteralPath $vswhere)){throw 'VSWhere unavailable'}
+          $msbuild=@(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe')
+          if($msbuild.Count -ne 1 -or -not (Test-Path -LiteralPath $msbuild[0])){throw 'MSBuild unavailable'}
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $msbuild[0])
+      - name: Check exact immutable original source and package procedure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD).Trim() -cne 'a0f91675a22481ee6d7a5cee7abf1720f3b57899' -or (git rev-parse 'HEAD^{tree}').Trim() -cne 'a5167b11b5384e4f3e891b75878fec75a7fa7856') { throw 'Exact source/tree mismatch' }
+          if ((git rev-parse 'HEAD:.github/workflows/foobar.yml').Trim() -cne '1846bb0ef517e727ede33dad3c1b365684b0bb06') { throw 'Original workflow mismatch' }
+          foreach ($n in @('GH_TOKEN','GITHUB_TOKEN','FB2K_DISCOGS_QA_TOKEN','CL','_CL_')) { if ([Environment]::GetEnvironmentVariable($n,'Process')) { throw 'Unexpected credential or compiler override' } }
+      - name: Build exact regular component archive and verify members
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: a0f91675a22481ee6d7a5cee7abf1720f3b57899
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = $env:EXPECTED_SOURCE_SHA
+          if ($sha -cnotmatch '^[a-f0-9]{40}$' -or (git rev-parse HEAD) -cne $sha) { throw 'Exact source checkout required' }
+          $root = Join-Path $PWD 'out/regular-package-qa'
+          if (Test-Path -LiteralPath $root) { throw 'Fresh output required' }
+          & ./scripts/local-acceptance-build.ps1 -SourceSha $sha -OutputDirectory $root
+          $output = Join-Path $root ('MMS-local-' + $sha)
+          $manifest = Get-Content -LiteralPath (Join-Path $output 'BUILD-MANIFEST.txt') -Raw
+          foreach ($proof in @("commit=$sha",'write_mode=readonly','analysis_only=true','physical_tags_write_enabled=false','external_cue_write_enabled=false','embedded_cue_write_enabled=false','file_operations_write_enabled=false','archive_dll_readback=PASS','status=PASS')) {
+            if ($proof -cnotin ($manifest -split '\r?\n')) { throw "Missing exact package proof: $proof" }
+          }
+          $packages = @(Get-ChildItem -LiteralPath $output -Filter '*.fb2k-component' -File)
+          if ($packages.Count -ne 1) { throw 'Expected one regular component' }
+          $package = $packages[0].FullName
+          $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("component_sha256=$hash" -cnotin ($manifest -split '\r?\n')) { throw 'Package hash mismatch' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $extracted = Join-Path $root 'host-input'
+          [IO.Compression.ZipFile]::ExtractToDirectory($package,$extracted)
+          foreach ($entry in @(@{Path='foo_music_metadata_studio.dll';Key='root_dll_sha256'},@{Path='x64/foo_music_metadata_studio.dll';Key='x64_dll_sha256'})) {
+            $dllHash = (Get-FileHash -LiteralPath (Join-Path $extracted $entry.Path) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (($entry.Key+'='+$dllHash) -cnotin ($manifest -split '\r?\n')) { throw 'Extracted host input differs from package receipt' }
+          }
+      - name: Load regular packaged Win32 DLL in foobar
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@31930d4fca571f449f2c57044bea5ba2e01f0ca7
+        with:
+          architecture: Win32
+          component-dll: out/regular-package-qa/host-input/foo_music_metadata_studio.dll
+          context-command: 'Music Metadata Studio/Prepare Tracks (Preview)...'
+          expected-window-title: 'Music Metadata Studio - Prepare Tracks (Read-only)'
+          required-control-ids: '270,273,271,291,292,293,294,299,303,304,305'
+      - name: Load regular packaged x64 DLL in foobar
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@31930d4fca571f449f2c57044bea5ba2e01f0ca7
+        with:
+          architecture: x64
+          component-dll: out/regular-package-qa/host-input/x64/foo_music_metadata_studio.dll
+          context-command: 'Music Metadata Studio/Prepare Tracks (Preview)...'
+          expected-window-title: 'Music Metadata Studio - Prepare Tracks (Read-only)'
+          required-control-ids: '270,273,271,291,292,293,294,299,303,304,305'
+      - name: Verify retained package identity after both host loads
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: a0f91675a22481ee6d7a5cee7abf1720f3b57899
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $PWD ('out/regular-package-qa/MMS-local-' + $env:EXPECTED_SOURCE_SHA)
+          $packages = @(Get-ChildItem -LiteralPath $output -Filter '*.fb2k-component' -File)
+          if ($packages.Count -ne 1) { throw 'Package missing after host QA' }
+          $manifest = Get-Content -LiteralPath (Join-Path $output 'BUILD-MANIFEST.txt') -Raw
+          $hash = (Get-FileHash -LiteralPath $packages[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("component_sha256=$hash" -cnotin ($manifest -split '\r?\n')) { throw 'Retained package changed' }
+          Write-Host "REGULAR_PACKAGE_HOST_READBACK=PASS SHA256=$hash SOURCE=$env:EXPECTED_SOURCE_SHA; no delivery"
+      - name: Checkout the exact companion transfer helper without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: .delivery-infrastructure
+          persist-credentials: false
+      - name: Reverify draft-only ACL and deliver the exact qualified retained combined package privately
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          python -I .delivery-infrastructure/shared/ci/studio_c8998af_private_delivery.py
+          if($LASTEXITCODE -ne 0){throw 'Private draft transfer failed'}
+      - name: Remove temporary retained candidate bytes
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $PWD 'out/regular-package-qa'
+          if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}
+          if(Test-Path -LiteralPath $root){throw 'Temporary package cleanup failed'}
+          Write-Host 'MMS_TEMP_CANDIDATE_CLEANUP=PASS'

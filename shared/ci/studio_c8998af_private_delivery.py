@@ -1,9 +1,9 @@
 import hashlib, json, os, pathlib, re, struct, subprocess, urllib.request, urllib.error, zipfile
 repo="lxsdd/dev-infrastructure-public"
 prefix="repos/"+repo
-sha="c8998af0647adda4f94ed1576d406ac4f2bf9024"
-tree="76637b3c445a661a6e7901ccd5c0ea3d2863baf1"
-tag_prefix="studio-private-c8998af-"
+sha="a0f91675a22481ee6d7a5cee7abf1720f3b57899"
+tree="a5167b11b5384e4f3e891b75878fec75a7fa7856"
+tag_prefix="studio-private-a0f9167-"
 tag=tag_prefix+os.environ["GITHUB_RUN_ID"]
 root=pathlib.Path("out/regular-package-qa")/("MMS-local-"+sha)
 def require(ok,message):
@@ -71,8 +71,8 @@ acl()
 require(not any(x["tag_name"].startswith(tag_prefix) for x in pages(prefix+"/releases?per_page=100")),"existing candidate draft; no duplicate delivery")
 row={"source_sha":sha,"source_tree":tree,"package":file.name,"package_sha256":sha256,"size":len(raw),
      "win32_dll_sha256":manifest["root_dll_sha256"],"x64_dll_sha256":manifest["x64_dll_sha256"],
-     "write_mode":"readonly","host_package_identity":"PASS","migration_scope":"original source and schema admission; owner profile not installed",
-     "prior_qualification_runs":[48985464921,48985464986],"transport_reference_run":48813971145,
+     "write_mode":"readonly","host_package_identity":"PASS","migration_scope":"original SDK regression both architectures and exact historic source/schema admission; owner profile not installed",
+     "prior_qualification_runs":[48991212300,48991212277],"transport_reference_run":48813971145,
      "delivery_run":os.environ["GITHUB_RUN_ID"]}
 body="PRIVATE OWNER CANDIDATE ONLY — never publish. Exact Music Metadata Studio + Precision CUE regular read-only package.\n"+json.dumps(row,indent=2,sort_keys=True)
 release_id=None
@@ -103,7 +103,7 @@ try:
     acl()
     denied("https://api.github.com/"+prefix+"/releases/"+str(release_id),"application/vnd.github+json")
     success=True
-    print("MMS_PRIVATE_DRAFT_DELIVERY=PASS; ANONYMOUS_DENIAL=PASS; NO_PUBLIC_TAG=PASS",flush=True)
+    print("MMS_PRIVATE_DRAFT_DELIVERY=PASS; ANONYMOUS_DENIAL=PASS; NO_PUBLIC_TAG=PASS SHA256="+sha256,flush=True)
 finally:
     if release_id is not None and not success:
         gh("api","--method","DELETE",prefix+"/releases/"+str(release_id))

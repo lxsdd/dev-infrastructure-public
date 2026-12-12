@@ -1,5 +1,5 @@
 name: Studio R2-017 regular candidate private delivery
-# Exact owner-authorized source; verify parent from immutable shallow commit header. Reuse central draft-only boundary 48813364834/48813971145.
+# Exact owner-authorized source; verify full SDK commit and immutable shallow parent header. Reuse central draft-only boundary 48813364834/48813971145.
 on:
   push:
     branches: [qa/studio-c8998af-private-delivery-20261212]

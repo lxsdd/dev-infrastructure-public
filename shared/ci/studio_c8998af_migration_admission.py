@@ -7,7 +7,7 @@ TREE = "a5167b11b5384e4f3e891b75878fec75a7fa7856"
 OLD = "95309706b8ac4c68de5e74435a9d22bf76e1d985"
 RECENT = "7a548837923498dc4dd30a15a6efb4d57bdad197"
 PREDECESSOR = "c8998af0647adda4f94ed1576d406ac4f2bf9024"
-SDK = "31a35947a7527826c2199491692802e3d8bd7"
+SDK = "31a35947a7527826c2199491692802e3ce3d8bd7"
 def require(ok, message):
     if not ok:
         raise RuntimeError(message)

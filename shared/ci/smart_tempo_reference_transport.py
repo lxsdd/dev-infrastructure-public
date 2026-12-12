@@ -31,14 +31,17 @@ class Refusal(Exception):
 _STAGE = "INITIAL"
 _STAGE_NAMES = frozenset({
     "INITIAL", "CONTEXT", "SPEC", "TOKEN_SETUP", "RETURN_ACL",
-    "VAULT_ACL", "VAULT_DRAFT_METADATA", "VAULT_ANONYMOUS_DENIAL",
+    "VAULT_ACL", "VAULT_REPO_METADATA", "VAULT_COLLABORATOR_LIST",
+    "VAULT_OWNER_PERMISSION", "VAULT_DRAFT_METADATA", "VAULT_ANONYMOUS_DENIAL",
     "VAULT_DOWNLOAD", "ARCHIVE_IDENTITY", "VAULT_RECHECK",
     "RETURN_DRAFT_TRANSFER", "TEMP_CLEANUP", "COMPLETE"
 })
 _REASON_NAMES = frozenset({
     "CONTEXT", "TOKEN_MISSING", "DUPLICATE_SPEC_FIELD", "SPEC_FIELDS",
     "SPEC_NUMBER", "SPEC_SIZE", "SPEC_DIGEST", "SPEC_NAME", "SPEC_TYPE",
-    "GITHUB_REQUEST", "PAGINATION", "REPO_IDENTITY", "ACL_SHAPE",
+    "GITHUB_REQUEST", "GITHUB_HTTP_401", "GITHUB_HTTP_403", "GITHUB_HTTP_404",
+    "GITHUB_HTTP_429", "GITHUB_HTTP_500", "GITHUB_HTTP_502", "GITHUB_HTTP_503",
+    "PAGINATION", "REPO_IDENTITY", "ACL_SHAPE",
     "ADDITIONAL_PRINCIPAL", "OWNER_PERMISSION", "VAULT_DRAFT", "VAULT_ASSET",
     "ANONYMOUS_ENDPOINT", "BROWSER_ENDPOINT", "ANONYMOUS_ACCESS",
     "ANONYMOUS_NOT_DENIED", "OUTER_IDENTITY", "ZIP_SIZE", "ZIP_INVENTORY",
@@ -166,6 +169,12 @@ def inspect_reference(data, s):
             "x64_sha256": s["x64_sha256"], "zip_crc": "PASS",
             "original_execution": "NOT_RUN", "original_observations": 0}
 
+def github_failure_code(stderr):
+    # Extract only a fixed HTTP status from the standard CLI failure suffix.
+    # Do not log stderr, endpoint, body, request headers or credential.
+    match = re.search(rb"\(HTTP (401|403|404|429|500|502|503)\)\s*$", stderr)
+    return "GITHUB_HTTP_" + match.group(1).decode("ascii") if match else "GITHUB_REQUEST"
+
 class GitHub:
     def __init__(self, token, config_dir):
         require(bool(token), "TOKEN_MISSING")
@@ -180,7 +189,7 @@ class GitHub:
     def raw(self, *args):
         p = subprocess.run(["gh", "api", *args], env=self.env, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=90, check=False)
-        require(p.returncode == 0, "GITHUB_REQUEST")
+        require(p.returncode == 0, github_failure_code(p.stderr))
         return p.stdout
 
     def json(self, path, *args):
@@ -211,9 +220,11 @@ def denied(url, accept):
 
 def owner_only(api, repo, private):
     prefix = "repos/"+repo
+    if private: stage("VAULT_REPO_METADATA")
     m = api.json(prefix)
     require(m["full_name"] == repo and m["owner"]["login"] == OWNER
             and m["private"] is private, "REPO_IDENTITY")
+    if private: stage("VAULT_COLLABORATOR_LIST")
     users = api.pages(prefix+"/collaborators?affiliation=all&per_page=100")
     require(all(isinstance(u.get("permissions"), dict) and
                 all(type(u["permissions"].get(k)) is bool for k in ("pull","push","admin"))
@@ -222,6 +233,7 @@ def owner_only(api, repo, private):
         rights = u["permissions"]
         if private or any(rights.get(k) is True for k in ("push","maintain","admin")):
             require(u["login"] == OWNER, "ADDITIONAL_PRINCIPAL")
+    if private: stage("VAULT_OWNER_PERMISSION")
     require(api.json(prefix+"/collaborators/"+OWNER+"/permission")["permission"] == "admin",
             "OWNER_PERMISSION")
 
@@ -390,6 +402,11 @@ def selftest():
                 self.assertNotIn("untrusted-secret", safe_failure(Refusal("GITHUB_REQUEST")))
             finally:
                 stage(previous)
+        def test_http_status_is_redacted(self):
+            self.assertEqual(github_failure_code(b"gh: private data (HTTP 403)\n"), "GITHUB_HTTP_403")
+            self.assertEqual(github_failure_code(b"arbitrary confidential text"), "GITHUB_REQUEST")
+            self.assertEqual(github_failure_code(b"gh: data (HTTP 418)"), "GITHUB_REQUEST")
+            self.assertNotIn("private data", safe_failure(Refusal(github_failure_code(b"gh: private data (HTTP 403)"))))
         def test_private_acl(self):
             class Fake:
                 def json(self,path):

@@ -26,6 +26,52 @@ MAX_BYTES = 64 * 1024 * 1024
 class Refusal(Exception):
     pass
 
+# Only these fixed labels may be emitted. Never emit response text, paths,
+# arbitrary exception messages, the token, spec, private identifiers or bytes.
+_STAGE = "INITIAL"
+_STAGE_NAMES = frozenset({
+    "INITIAL", "CONTEXT", "SPEC", "TOKEN_SETUP", "RETURN_ACL",
+    "VAULT_ACL", "VAULT_DRAFT_METADATA", "VAULT_ANONYMOUS_DENIAL",
+    "VAULT_DOWNLOAD", "ARCHIVE_IDENTITY", "VAULT_RECHECK",
+    "RETURN_DRAFT_TRANSFER", "TEMP_CLEANUP", "COMPLETE"
+})
+_REASON_NAMES = frozenset({
+    "CONTEXT", "TOKEN_MISSING", "DUPLICATE_SPEC_FIELD", "SPEC_FIELDS",
+    "SPEC_NUMBER", "SPEC_SIZE", "SPEC_DIGEST", "SPEC_NAME", "SPEC_TYPE",
+    "GITHUB_REQUEST", "PAGINATION", "REPO_IDENTITY", "ACL_SHAPE",
+    "ADDITIONAL_PRINCIPAL", "OWNER_PERMISSION", "VAULT_DRAFT", "VAULT_ASSET",
+    "ANONYMOUS_ENDPOINT", "BROWSER_ENDPOINT", "ANONYMOUS_ACCESS",
+    "ANONYMOUS_NOT_DENIED", "OUTER_IDENTITY", "ZIP_SIZE", "ZIP_INVENTORY",
+    "ZIP_PATH", "ZIP_DUPLICATE", "ZIP_SPECIAL", "ZIP_EXPANSION", "ZIP_CRC",
+    "ZIP_MEMBER", "COMPONENT_IDENTITY", "R6_SIZE", "PE_HEADER", "PE_SIGNATURE",
+    "ORIGINAL_DLL_IDENTITY", "RETURN_ALREADY_EXISTS", "RETURN_TAG_EXISTS",
+    "RETURN_DRAFT_ADMISSION", "RETURN_UPLOAD_ENDPOINT", "RETURN_ASSET",
+    "RETURN_BYTE_READBACK", "RETURN_PUBLIC_TAG", "RETURN_CLEANUP",
+    "SELFTEST", "MODE"
+})
+
+def stage(name):
+    global _STAGE
+    require(name in _STAGE_NAMES, "CONTEXT")
+    _STAGE = name
+
+def safe_failure(exc):
+    if isinstance(exc, Refusal) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        reason = exc.args[0] if exc.args[0] in _REASON_NAMES else "UNCLASSIFIED_REFUSAL"
+    elif isinstance(exc, json.JSONDecodeError):
+        reason = "INVALID_JSON"
+    elif isinstance(exc, zipfile.BadZipFile):
+        reason = "INVALID_ZIP"
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        reason = "SUBPROCESS_TIMEOUT"
+    elif isinstance(exc, (KeyError, TypeError, IndexError, AttributeError)):
+        reason = "RESPONSE_SHAPE"
+    elif isinstance(exc, (OSError, urllib.error.URLError)):
+        reason = "IO_FAILURE"
+    else:
+        reason = "UNCLASSIFIED_ERROR"
+    return "R6_REFERENCE_TRANSPORT=REFUSED STAGE=" + _STAGE + " REASON=" + reason
+
 def require(condition, code):
     if not condition:
         raise Refusal(code)
@@ -191,13 +237,16 @@ def anonymous_asset(repo, rid, asset):
     denied(browser, "application/octet-stream")
 
 def vault_asset(api, s):
+    stage("VAULT_ACL")
     owner_only(api, VAULT, True)
+    stage("VAULT_DRAFT_METADATA")
     release = api.json(release_path(VAULT, s["release_id"]))
     require(release["id"] == s["release_id"] and release["draft"] is True
             and release["tag_name"] == "" and len(release["assets"]) == 1, "VAULT_DRAFT")
     a = release["assets"][0]
     require(a["id"] == s["asset_id"] and a["name"] == s["asset_name"]
             and a["size"] == s["size"] and a["digest"] == "sha256:"+s["sha256"], "VAULT_ASSET")
+    stage("VAULT_ANONYMOUS_DENIAL")
     anonymous_asset(VAULT, s["release_id"], a)
     return a
 
@@ -248,26 +297,36 @@ def confidential_receipt(api, data, tmp, run_id, sha):
         raise
 
 def real():
+    stage("CONTEXT")
     admit_context(os.environ)
+    stage("SPEC")
     s = spec_parse(os.environ.get("ST_R6_SPEC", ""))
+    stage("TOKEN_SETUP")
     with tempfile.TemporaryDirectory(prefix="r6-protected-") as tmp:
         vault = GitHub(os.environ.get("ST_R6_VAULT_TOKEN"), pathlib.Path(tmp)/"vault-gh")
         target = GitHub(os.environ.get("ST_R6_RETURN_TOKEN"), pathlib.Path(tmp)/"return-gh")
         # No archive code, DLL, shell hook, checkout or external dependency is executed.
         # Check both trust boundaries before reading the private payload.
+        stage("RETURN_ACL")
         owner_only(target, DEST, False)
         vault_asset(vault, s)
+        stage("VAULT_DOWNLOAD")
         data = vault.asset(VAULT, s["asset_id"])
+        stage("ARCHIVE_IDENTITY")
         receipt = inspect_reference(data, s)
+        stage("VAULT_RECHECK")
         vault_asset(vault, s)
         receipt.update({"schema": 1, "scope":"REFERENCE_TRANSPORT_ONLY",
                         "source_commit":os.environ["GITHUB_SHA"], "run_id":os.environ["GITHUB_RUN_ID"],
                         "private_asset_id":s["asset_id"], "private_release_id":s["release_id"],
                         "archive_bytes":len(data), "vault_acl":"PASS", "vault_anonymous_denial":"PASS",
                         "original_execution":"NOT_RUN", "original_observations":0})
+        stage("RETURN_DRAFT_TRANSFER")
         confidential_receipt(target, json.dumps(receipt,sort_keys=True).encode("utf-8"), tmp,
                              os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
         del data
+        stage("TEMP_CLEANUP")
+    stage("COMPLETE")
     print("R6_PROTECTED_INTAKE_AND_CONFIDENTIAL_RECEIPT=PASS; ORIGINAL_EXECUTION=NOT_RUN")
 
 def selftest():
@@ -316,6 +375,21 @@ def selftest():
             admit_context(e)
             for k in ("GITHUB_ACTOR","GITHUB_REF","GITHUB_TRIGGERING_ACTOR","GITHUB_RUN_ATTEMPT"):
                 with self.assertRaises(Refusal): admit_context(dict(e,**{k:"wrong"}))
+        def test_diagnostic_never_echoes_arbitrary_message(self):
+            private = "synthetic-secret-DO-NOT-LOG"
+            for error in (Refusal(private), ValueError(private), KeyError(private), OSError(private)):
+                self.assertNotIn(private, safe_failure(error))
+            self.assertIn("REASON=TOKEN_MISSING", safe_failure(Refusal("TOKEN_MISSING")))
+            self.assertIn("REASON=UNCLASSIFIED_REFUSAL", safe_failure(Refusal(private)))
+        def test_diagnostic_stages_are_fixed(self):
+            previous = _STAGE
+            try:
+                stage("VAULT_DOWNLOAD")
+                self.assertIn("STAGE=VAULT_DOWNLOAD", safe_failure(Refusal("GITHUB_REQUEST")))
+                with self.assertRaises(Refusal): stage("untrusted-secret")
+                self.assertNotIn("untrusted-secret", safe_failure(Refusal("GITHUB_REQUEST")))
+            finally:
+                stage(previous)
         def test_private_acl(self):
             class Fake:
                 def json(self,path):
@@ -335,7 +409,7 @@ if __name__ == "__main__":
             real()
         else:
             raise Refusal("MODE")
-    except Exception:
-        # Never log exception strings, URLs, response bodies, archive bytes or secrets.
-        print("R6_REFERENCE_TRANSPORT=REFUSED", file=sys.stderr)
+    except Exception as exc:
+        # Fixed allowlisted codes only: no exception strings or private details.
+        print(safe_failure(exc), file=sys.stderr)
         sys.exit(1)

@@ -1,0 +1,122 @@
+name: Smart Tempo R6 protected native original reference
+# Existing qualified input/return boundary and R6 original operator are reused.
+# Review only new integration syntax; no repeated transport-only tests.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/smart-tempo-r6-protected-transport.yml'
+      - 'shared/ci/smart_tempo_reference_transport.py'
+      - 'shared/ci/smart_tempo_r6_native_operator.py'
+      - 'shared/ci/smart_tempo_r6_native_host.ps1'
+      - 'shared/ci/r6-pinned-installer-cache.ps1'
+  push:
+    branches: [qa/smart-tempo-210-r6-reference]
+    paths:
+      - 'qa/smart-tempo-210-reference-request.json'
+permissions:
+  contents: read
+concurrency:
+  group: smart-tempo-r6-protected-transport
+  cancel-in-progress: false
+jobs:
+  secret-free-transport-review:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/smart-tempo-210-r6-reference'
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate only new native operator source syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          python -I -c "import ast,pathlib; ast.parse(pathlib.Path('shared/ci/smart_tempo_r6_native_operator.py').read_text(encoding='utf-8'))"
+          if($LASTEXITCODE -ne 0){throw 'Native Python syntax invalid'}
+          foreach($path in @('shared/ci/smart_tempo_r6_native_host.ps1','shared/ci/r6-pinned-installer-cache.ps1')){
+            $tokens=$null; $errors=$null
+            $null=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path,[ref]$tokens,[ref]$errors)
+            if($errors.Count -ne 0){throw 'Native PowerShell syntax invalid'}
+          }
+          Write-Host 'R6_NATIVE_INTEGRATION_SYNTAX=PASS'
+  protected-reference-transfer:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'push' && github.ref == 'refs/heads/qa/smart-tempo-210-r6-reference' && github.actor == 'lxsdd' && github.triggering_actor == 'lxsdd' && github.run_attempt == 1
+    environment: smart-tempo-210-reference
+    runs-on: windows-2022
+    timeout-minutes: 240
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify reviewed parent, marker-only change and successful secret-free review
+        id: request
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $requestPath = 'qa/smart-tempo-210-reference-request.json'
+          $scriptPath = 'shared/ci/smart_tempo_reference_transport.py'
+          $workflowPath = '.github/workflows/smart-tempo-r6-protected-transport.yml'
+          $request = Get-Content -LiteralPath $requestPath -Raw | ConvertFrom-Json
+          $parent = (& git rev-parse 'HEAD^').Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -cnotmatch '^[a-f0-9]{40}$' -or $parent -cne $request.reviewed_head) { throw 'Reviewed parent mismatch' }
+          if ((& git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          $paths = @(& git diff-tree --no-commit-id --name-only -r HEAD)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 1 -or $paths[0] -cne $requestPath) { throw 'Only the protected request marker may change' }
+          foreach ($item in @(@{path=$scriptPath; expected=$request.script_blob},@{path=$workflowPath; expected=$request.workflow_blob},@{path='shared/ci/smart_tempo_r6_native_operator.py'; expected=$request.operator_blob},@{path='shared/ci/smart_tempo_r6_native_host.ps1'; expected=$request.host_blob},@{path='shared/ci/r6-pinned-installer-cache.ps1'; expected=$request.installer_blob})) {
+            if ($item.expected -cnotmatch '^[a-f0-9]{40}$' -or (& git rev-parse "HEAD:$($item.path)").Trim() -cne $item.expected -or (& git rev-parse "${parent}:$($item.path)").Trim() -cne $item.expected) { throw 'Reviewed source blob mismatch' }
+          }
+          $reviewId = [string]$request.review_run_id
+          if ($reviewId -cnotmatch '^[0-9]+$') { throw 'Review run identity invalid' }
+          $reviewRaw = & gh api "repos/lxsdd/dev-infrastructure-public/actions/runs/$reviewId" 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'Review run lookup failed' }
+          $review = $reviewRaw | ConvertFrom-Json
+          if ($review.head_sha -cne $parent -or $review.event -cne 'pull_request' -or $review.status -cne 'completed' -or $review.conclusion -cne 'success' -or $review.path -cne $workflowPath -or $review.run_attempt -ne 1) { throw 'Exact secret-free review is not successful' }
+          $jobsRaw = & gh api "repos/lxsdd/dev-infrastructure-public/actions/runs/$reviewId/jobs" 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'Review job lookup failed' }
+          $jobs = ($jobsRaw | ConvertFrom-Json).jobs
+          $testJobs = @($jobs | Where-Object { $_.name -ceq 'secret-free-transport-review' })
+          $protectedJobs = @($jobs | Where-Object { $_.name -ceq 'protected-reference-transfer' })
+          if ($testJobs.Count -ne 1 -or $testJobs[0].conclusion -cne 'success' -or $protectedJobs.Count -ne 1 -or $protectedJobs[0].conclusion -cne 'skipped') { throw 'Secret-free job boundary mismatch' }
+          $artifactsRaw = & gh api "repos/lxsdd/dev-infrastructure-public/actions/runs/$reviewId/artifacts" 2>$null
+          if ($LASTEXITCODE -ne 0 -or ($artifactsRaw | ConvertFrom-Json).total_count -ne 0) { throw 'Review artifacts are not empty' }
+          $diagnose = $request.PSObject.Properties.Name -contains 'diagnostic_run_id'
+          if ($diagnose -and ([string]$request.diagnostic_run_id -cnotmatch '^[0-9]+$')) { throw 'Diagnostic run ID invalid' }
+          if ($diagnose) { 'diagnose=true' >> $env:GITHUB_OUTPUT } else { 'diagnose=false' >> $env:GITHUB_OUTPUT }
+          Write-Host 'R6_REVIEWED_SOURCE_ADMISSION=PASS'
+      - name: Read prior native failure evidence into its confidential receipt
+        if: steps.request.outputs.diagnose == 'true'
+        shell: pwsh
+        env:
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py diagnose
+      - name: Admit existing authenticated original archive for actual execution
+        if: steps.request.outputs.diagnose == 'false'
+        id: intake
+        shell: pwsh
+        env:
+          ST_R6_VAULT_TOKEN: ${{ secrets.SMART_TEMPO_R6_VAULT_READ }}
+          ST_R6_SPEC: ${{ secrets.SMART_TEMPO_R6_REFERENCE_SPEC }}
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py intake
+      - name: Execute actual isolated Win32 and x64 pilot then original 800-case R6 protocol
+        if: steps.intake.outcome == 'success'
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py execute
+      - name: Return actual native evidence through the existing confidential draft boundary
+        if: always() && steps.intake.outcome == 'success'
+        shell: pwsh
+        env:
+          ST_R6_RETURN_TOKEN: ${{ github.token }}
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py return
+      - name: Remove original input, isolated hosts and temporary result bytes
+        if: always()
+        shell: pwsh
+        run: python -I shared/ci/smart_tempo_r6_native_operator.py cleanup
+# No public data, Actions artifacts, caches, tags, product writes or retries.

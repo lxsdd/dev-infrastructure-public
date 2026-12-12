@@ -1,0 +1,369 @@
+#requires -Version 7.2
+[CmdletBinding()]
+param(
+ [Parameter(Mandatory)][string]$Root,
+ [Parameter(Mandatory)][ValidateSet('x86','x64')][string]$Architecture,
+ [Parameter(Mandatory)][ValidateSet('Prepare','Measure','Cleanup')][string]$Mode,
+ [Parameter(Mandatory)][string]$Evidence,
+ [switch]$Negative
+)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -cne 'lxsdd/dev-infrastructure-public' -or $env:GITHUB_REF -cne 'refs/heads/qa/smart-tempo-210-r6-reference'){throw 'Isolated runner only'}
+$rootFull=[IO.Path]::GetFullPath($Root)
+if($rootFull -cne (Join-Path $env:RUNNER_TEMP ('r6-native-'+$env:GITHUB_RUN_ID))){throw 'Unexpected runner-local root'}
+if($Mode -eq 'Cleanup'){
+ foreach($p in @(Get-Process foobar2000 -ErrorAction SilentlyContinue)){
+   if($p.Path -and $p.Path.StartsWith($rootFull+'\',[StringComparison]::OrdinalIgnoreCase)){Stop-Process -Id $p.Id -Force -ErrorAction Stop}
+ }
+ exit 0
+}
+foreach($n in @('GH_TOKEN','GITHUB_TOKEN','ST_R6_VAULT_TOKEN','ST_R6_RETURN_TOKEN','ST_R6_SPEC')){
+ if([Environment]::GetEnvironmentVariable($n,'Process')){throw 'Credentials forbidden during host execution'}
+}
+. (Join-Path $PSScriptRoot 'r6-pinned-installer-cache.ps1')
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class R6NativeWindow {
+ delegate bool Callback(IntPtr h,IntPtr p);
+ [DllImport("user32.dll")] static extern bool EnumWindows(Callback f,IntPtr p);
+ [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h,Callback f,IntPtr p);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int cmd);
+ public static bool FocusOwned(IntPtr h,uint pid){
+  uint owner;GetWindowThreadProcessId(h,out owner);
+  if(owner!=pid||!IsWindowVisible(h))return false;
+  ShowWindow(h,9);SetForegroundWindow(h);
+  System.Threading.Thread.Sleep(300);
+  IntPtr fg=GetForegroundWindow();
+  uint active;GetWindowThreadProcessId(fg,out active);
+  return fg==h&&active==pid;
+ }
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h,StringBuilder b,int cap);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h,StringBuilder b,int cap);
+ [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+ [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h,uint m,IntPtr w,IntPtr l,uint flags,uint timeout,out IntPtr result);
+ public static IntPtr[] Windows(uint pid) {
+  var a=new List<IntPtr>();EnumWindows((h,p)=>{uint owner;GetWindowThreadProcessId(h,out owner);if(owner==pid&&IsWindowVisible(h))a.Add(h);return true;},IntPtr.Zero);return a.ToArray();
+ }
+ public static IntPtr[] Children(IntPtr h) {
+  var a=new List<IntPtr>();EnumChildWindows(h,(c,p)=>{if(IsWindowVisible(c))a.Add(c);return true;},IntPtr.Zero);return a.ToArray();
+ }
+ public static string Title(IntPtr h) {var b=new StringBuilder(512);GetWindowTextW(h,b,b.Capacity);return b.ToString();}
+ public static string Class(IntPtr h) {var b=new StringBuilder(128);GetClassNameW(h,b,b.Capacity);return b.ToString();}
+ public static long Number(IntPtr h,uint msg) {IntPtr r;if(SendMessageTimeoutW(h,msg,IntPtr.Zero,IntPtr.Zero,2,5000,out r)==IntPtr.Zero)throw new InvalidOperationException("native message timeout");return r.ToInt64();}
+ public static string Text(IntPtr h) {
+  long len=Number(h,0x000E);if(len<0||len>8000000)throw new InvalidOperationException("native text length");
+  IntPtr b=Marshal.AllocHGlobal(checked((int)(len+1)*2));
+  try {IntPtr r;if(SendMessageTimeoutW(h,0x000D,new IntPtr(len+1),b,2,5000,out r)==IntPtr.Zero)throw new InvalidOperationException("native text read");return Marshal.PtrToStringUni(b,checked((int)r.ToInt64()));}finally{Marshal.FreeHGlobal(b);}
+ }
+ public static bool Click(IntPtr h){IntPtr r;return IsWindowVisible(h)&&IsWindowEnabled(h)&&SendMessageTimeoutW(h,0x00F5,IntPtr.Zero,IntPtr.Zero,2,5000,out r)!=IntPtr.Zero;}
+ public static bool Close(IntPtr h){IntPtr r;return SendMessageTimeoutW(h,0x0010,IntPtr.Zero,IntPtr.Zero,2,5000,out r)!=IntPtr.Zero;}
+}
+'@
+function Save-Json($obj,[string]$path){
+ [IO.File]::WriteAllText($path,($obj|ConvertTo-Json -Depth 20 -Compress),[Text.UTF8Encoding]::new($false))
+}
+function SHA([string]$path){
+ $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ try {return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()}finally{$stream.Dispose()}
+}
+function Quote-Arg([string]$value){
+ if($value.Contains('"') -or $value.Contains([char]0)){throw 'Invalid native argument'}
+ return '"'+$value+'"'
+}
+$arch=if($Architecture -eq 'x86'){'Win32'}else{'x64'}
+$target=Join-Path $rootFull ('host-'+$Architecture)
+$exe=Join-Path $target 'foobar2000.exe'
+$dll=Join-Path $target 'components/foo_smart_tempo.dll'
+$statePath=Join-Path $Evidence 'host.json'
+function Forward([string]$CommandLine){
+ $q=Start-Process -FilePath $exe -WorkingDirectory $target -ArgumentList $CommandLine -PassThru
+ try{if(-not $q.WaitForExit(20000) -or $q.ExitCode -ne 0){throw 'Native command did not complete'}}finally{if(-not $q.HasExited){Stop-Process -Id $q.Id -Force}}
+}
+function Windows([uint32]$id,[string]$pattern){
+ return @([R6NativeWindow]::Windows($id)|Where-Object{[R6NativeWindow]::Title($_) -cmatch $pattern})
+}
+function Wait-Window([uint32]$id,[string]$pattern,[int]$seconds){
+ $until=[DateTime]::UtcNow.AddSeconds($seconds)
+ do{
+  $w=@(Windows $id $pattern)
+  if($w.Count -gt 1){throw 'Ambiguous native window'}
+  if($w.Count -eq 1){return $w[0]}
+  Start-Sleep -Milliseconds 250
+ }while([DateTime]::UtcNow -lt $until)
+ throw ('Required native window not observed: '+$pattern)
+}
+function Describe([uint32]$id){
+ $list=@()
+ foreach($w in [R6NativeWindow]::Windows($id)){
+  $items=@()
+  foreach($c in [R6NativeWindow]::Children($w)){
+   try{$items+=@{id=[R6NativeWindow]::GetDlgCtrlID($c);class=[R6NativeWindow]::Class($c);text=[R6NativeWindow]::Text($c)}}catch{}
+  }
+  $list+=@{title=[R6NativeWindow]::Title($w);controls=$items}
+ }
+ return $list
+}
+function Button([IntPtr]$w,[string]$pattern){
+ return @([R6NativeWindow]::Children($w)|Where-Object{
+  [R6NativeWindow]::Class($_) -ceq 'Button' -and [R6NativeWindow]::Text($_) -cmatch $pattern
+ })
+}
+function Select-UIA([IntPtr]$w,[string]$name,[System.Windows.Automation.ControlType]$type){
+ $rootEl=[System.Windows.Automation.AutomationElement]::FromHandle($w)
+ $conditions=[System.Windows.Automation.AndCondition]::new(
+  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$name),
+  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type))
+ $els=$rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants,$conditions)
+ if($els.Count -ne 1){return $false}
+ $p=$els[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+ $p.Select()
+ Start-Sleep -Milliseconds 500
+ return $true
+}
+function Read-Controls([IntPtr]$w){
+ $rows=@()
+ foreach($c in [R6NativeWindow]::Children($w)){
+  $cl=[R6NativeWindow]::Class($c)
+  $id=[R6NativeWindow]::GetDlgCtrlID($c)
+  if($id -le 2 -or $cl -notmatch '^(Button|Edit|ComboBox|Static|SysListView32)$'){continue}
+  $txt=[R6NativeWindow]::Text($c)
+  if($cl -eq 'Button'){$value=[R6NativeWindow]::Number($c,0x00F0)}
+  elseif($cl -eq 'ComboBox'){$value=[R6NativeWindow]::Number($c,0x0147)}
+  elseif($cl -eq 'SysListView32'){$value=[R6NativeWindow]::Number($c,0x1004)}
+  else{$value=$txt}
+  $rows+= [ordered]@{id=$id;class=$cl;text=$txt;value=$value}
+ }
+ return @($rows|Sort-Object id,class,text)
+}
+function Find-Preferences([uint32]$id,[int]$seconds){
+ # Find the genuine settings dialog independently of its selected/expanded page.
+ $until=[DateTime]::UtcNow.AddSeconds($seconds)
+ do{
+  $found=@()
+  foreach($window in [R6NativeWindow]::Windows($id)){
+   $title=[R6NativeWindow]::Title($window)
+   $trees=@([R6NativeWindow]::Children($window)|Where-Object{[R6NativeWindow]::Class($_) -ceq 'SysTreeView32'})
+   if($title -match '(?i)\bPreferences\b' -and $trees.Count -eq 1){$found+= $window}
+  }
+  if($found.Count -gt 1){throw 'Ambiguous original preferences window'}
+  if($found.Count -eq 1){return $found[0]}
+  Start-Sleep -Milliseconds 250
+ }while([DateTime]::UtcNow -lt $until)
+ return [IntPtr]::Zero
+}
+function Select-TempoTree([IntPtr]$w){
+ # UIA may not expose descendants of collapsed branches. Expand real tree
+ # nodes only, never click settings, write buttons or unrelated dialog controls.
+ $tree=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -ceq 'SysTreeView32'})
+ if($tree.Count -ne 1){throw 'Original preferences tree ambiguous'}
+ $el=[System.Windows.Automation.AutomationElement]::FromHandle($tree[0])
+ $kind=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TreeItem)
+ for($pass=0;$pass -lt 12;$pass++){
+  $nodes=$el.FindAll([System.Windows.Automation.TreeScope]::Descendants,$kind)
+  if($nodes.Count -gt 500){throw 'Original preferences tree exceeds bound'}
+  $inventory=@(foreach($node in $nodes){$node.Current.Name})
+  Save-Json $inventory (Join-Path $Evidence 'preferences-tree.json')
+  $matched=@($nodes|Where-Object{$_.Current.Name -ceq 'Smart Tempo'})
+  if($matched.Count -gt 1){throw 'Ambiguous Smart Tempo settings page'}
+  if($matched.Count -eq 1){
+   $pat=$matched[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+   $pat.Select()
+   Start-Sleep -Milliseconds 750
+   if(-not $pat.Current.IsSelected){throw 'Smart Tempo tree selection not verified'}
+   return
+  }
+  $expanded=$false
+  foreach($node in $nodes){
+   $pat=$null
+   if($node.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pat) -and $pat.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed){
+    $pat.Expand()
+    $expanded=$true
+   }
+  }
+  if(-not $expanded){break}
+  Start-Sleep -Milliseconds 500
+ }
+ throw 'Smart Tempo page absent from expanded original preferences tree'
+}
+function Get-Settings([uint32]$id){
+ # Use the actual host's full File/Preferences menu command. Prefer a
+ # uniquely observed existing settings dialog; don't toggle it closed.
+ $w=Find-Preferences $id 1
+ if($w -eq [IntPtr]::Zero){
+  Forward '/show'
+  Forward '/command:"File/Preferences"'
+  $w=Find-Preferences $id 10
+ }
+ if($w -eq [IntPtr]::Zero){
+  Forward '/command:Preferences'
+  $w=Find-Preferences $id 5
+ }
+ if($w -eq [IntPtr]::Zero){
+  $main=(Get-Process -Id $id).MainWindowHandle
+  if($main -eq [IntPtr]::Zero -or -not [R6NativeWindow]::FocusOwned($main,$id)){throw 'Cannot focus isolated original host for preferences'}
+  [Windows.Forms.SendKeys]::SendWait('^p')
+  $w=Find-Preferences $id 15
+ }
+ if($w -eq [IntPtr]::Zero){throw 'Original preferences dialog not observed via full menu, leaf or native shortcut'}
+ Select-TempoTree $w
+ $tabs=@()
+ $tagging=Select-UIA $w 'Tagging' ([System.Windows.Automation.ControlType]::TabItem)
+ $auto=@(Button $w '^(?:Write tags automatically|Automatically write tags|Automatically update BPM tags)$')
+ if($auto.Count -ne 1 -or [R6NativeWindow]::Number($auto[0],0x00F0) -ne 0){throw 'Original automatic tag writing is not observably OFF'}
+ $tabs+= [ordered]@{page='Tagging';controls=@(Read-Controls $w)}
+ foreach($name in @('Algorithm','Genre Rules')){
+  if(Select-UIA $w $name ([System.Windows.Automation.ControlType]::TabItem)){
+   $tabs+= [ordered]@{page=$name;controls=@(Read-Controls $w)}
+  }elseif($tagging){throw 'Original settings tab not observed'}
+ }
+ $cancel=@(Button $w '^Cancel$')
+ if($cancel.Count -ne 1 -or -not [R6NativeWindow]::Click($cancel[0])){throw 'Preferences cancel not available'}
+ return [ordered]@{auto_write=$false;pages=$tabs}
+}
+function Snapshot-Database{
+ $files=@(Get-ChildItem -LiteralPath $target -Recurse -File|Where-Object{$_.Name -match '^(metadb(?:[^\\/]*)\.sqlite(?:-wal|-shm)?|database\.dat)$'}|Sort-Object FullName)
+ if($files.Count -eq 0){throw 'No actual metadata database to verify'}
+ return @($files|ForEach-Object{[ordered]@{path=[IO.Path]::GetRelativePath($target,$_.FullName);size=$_.Length;sha256=(SHA $_.FullName)}})
+}
+function Console-Text([uint32]$id){
+ $existing=@(Windows $id '^Console$')
+ if($existing.Count -eq 0){Forward '/command:"View/Console"'}
+ $w=Wait-Window $id '^Console$' 15
+ $copy=@(Button $w '^&?Copy(?: all)?$')
+ if($copy.Count -eq 1){
+  [Windows.Forms.Clipboard]::SetText('R6_NATIVE_CLIPBOARD_SENTINEL')
+  if(-not [R6NativeWindow]::Click($copy[0])){throw 'Console copy failed'}
+  Start-Sleep -Milliseconds 300
+  $text=[Windows.Forms.Clipboard]::GetText()
+  if($text -and $text -cne 'R6_NATIVE_CLIPBOARD_SENTINEL'){return $text}
+ }
+ $texts=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -match '^(Edit|RichEdit|RICHEDIT)' }|ForEach-Object{[R6NativeWindow]::Text($_)}|Where-Object{$_})
+ if($texts.Count -ne 1){throw 'Full native console export unavailable'}
+ return [string]$texts[0]
+}
+if($Mode -eq 'Prepare'){
+ if(@(Get-Process foobar2000 -ErrorAction SilentlyContinue).Count -ne 0){throw 'Unrelated or stale foobar process'}
+ if(-not (Test-Path -LiteralPath $exe)){
+  $filename=if($arch -eq 'Win32'){'foobar2000_v2.26.1.exe'}else{'foobar2000-x64_v2.26.1.exe'}
+  $hash=if($arch -eq 'Win32'){'849BC4424326DA81049746E9A2255A3A707E56B76CC69ED11714ED23C69ECE52'}else{'72FE15A88B085EE4E49D68114E2BB9655000C2E0FDF40DCC128BBEF8BCAF3600'}
+  $installer=Get-FoobarPinnedInstaller -Architecture $arch -Version '2.26.1' -Url ('https://www.foobar2000.org/files/'+$filename) -Sha256 $hash -CacheRoot $rootFull -MirrorUrl ('https://github.com/lxsdd/dev-infrastructure-public/releases/download/foobar-ci-upstream-v2.26.1/'+$filename)
+  $i=Start-Process -FilePath $installer -ArgumentList @('/S',"/D=$target") -Wait -PassThru
+  if($i.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $exe)){throw 'Pinned portable host installation failed'}
+  New-Item -ItemType File -Force -Path (Join-Path $target 'portable_mode_enabled')|Out-Null
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dll)|Out-Null
+  Copy-Item -LiteralPath (Join-Path $rootFull ('dll/'+$Architecture+'/foo_smart_tempo.dll')) -Destination $dll
+ }
+ $expected=SHA (Join-Path $rootFull ('dll/'+$Architecture+'/foo_smart_tempo.dll'))
+ if((SHA $dll) -cne $expected){throw 'Installed original DLL identity mismatch'}
+ $proc=Start-Process -FilePath $exe -WorkingDirectory $target -PassThru
+ try{
+  $loaded=$false
+  for($i=0;$i -lt 60;$i++){
+   Start-Sleep -Milliseconds 500
+   $proc.Refresh()
+   if($proc.HasExited){throw 'Original host exited'}
+   try{
+    $modules=@((Get-Process -Id $proc.Id).Modules|Where-Object{$_.ModuleName -ieq 'foo_smart_tempo.dll' -and $_.FileName -ieq $dll})
+    if($modules.Count -eq 1){$loaded=$true;break}
+   }catch{}
+  }
+  if(-not $loaded){throw 'Original component not loaded'}
+  # Wait for the default UI to become responsive after module admission.
+  # A fresh portable host may display its genuine first-start layout dialog.
+  # Only the exact layout dialog's own OK is eligible; no component config is changed.
+  Start-Sleep -Seconds 3
+  $firstRun=@(Windows $proc.Id '^Quick Appearance Setup$')
+  if($firstRun.Count -gt 1){throw 'Ambiguous first-start layout dialog'}
+  if($firstRun.Count -eq 1){
+   $ok=@(Button $firstRun[0] '^&?OK$')
+   if($ok.Count -ne 1 -or -not [R6NativeWindow]::Click($ok[0])){throw 'Default disposable layout confirmation unavailable'}
+   Start-Sleep -Seconds 2
+  }
+  $settings=Get-Settings $proc.Id
+  Save-Json $settings (Join-Path $Evidence 'settings.json')
+  $version=(Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+  Save-Json ([ordered]@{pid=$proc.Id;exe=$exe;dll=$dll;host_version=$version;component_sha256=$expected;no_auto_write=$true}) $statePath
+ }catch{
+  Save-Json @(Describe $proc.Id) (Join-Path $Evidence 'native-windows.json')
+  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+  throw
+ }
+ exit 0
+}
+$state=Get-Content -LiteralPath $statePath -Raw|ConvertFrom-Json
+$proc=Get-Process -Id $state.pid
+if($proc.Path -ine $exe -or (SHA $dll) -cne $state.component_sha256){throw 'Host session identity changed'}
+try{
+ $files=@(Get-Content -LiteralPath (Join-Path $Evidence 'input-paths.json') -Raw|ConvertFrom-Json)
+ if($files.Count -lt 1 -or $files.Count -gt 40){throw 'Unexpected synthetic input count'}
+ foreach($f in $files){if(-not [IO.Path]::GetFullPath($f).StartsWith($rootFull+'\',[StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $f -PathType Leaf)){throw 'Non-isolated input refused'}}
+ $before=@($files|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
+ $fileArgs=($files|ForEach-Object{Quote-Arg $_}) -join ' '
+ if(-not $Negative){Forward ('/add /immediate '+$fileArgs);Start-Sleep -Seconds 3}
+ $dbBefore=@(Snapshot-Database)
+ $prior=Console-Text $proc.Id
+ if($prior -match 'foo_smart_tempo: \[[^\r\n]+\] Final Output:'){throw 'Non-fresh native console'}
+ # The command is the original analysis-only context command. Never invoke Update files.
+ Forward ('/context_command:"Smart Tempo Analysis" '+$fileArgs)
+ $deadline=[DateTime]::UtcNow.AddMinutes(7)
+ $completed=$false
+ $errorObserved=$false
+ do{
+  $proc.Refresh()
+  if($proc.HasExited){throw 'Original host exited during analysis'}
+  $results=@(Windows $proc.Id '^Smart Tempo Analysis Results$')
+  if($results.Count -gt 1){throw 'Ambiguous result dialog'}
+  if($results.Count -eq 1){
+   $cancel=@(Button $results[0] '^Cancel$')
+   $update=@(Button $results[0] '^&?Update files$')
+   if($cancel.Count -ne 1 -or $update.Count -ne 1){throw 'Original result no-write controls not identified'}
+   if(-not [R6NativeWindow]::Click($cancel[0])){throw 'Cancel-only result action failed'}
+   $completed=$true
+   break
+  }
+  if($Negative){
+   foreach($w in [R6NativeWindow]::Windows($proc.Id)){
+    $title=[R6NativeWindow]::Title($w)
+    if($title -match '(?i)error|failed|unsupported|invalid'){
+     $errorObserved=$true
+     if(-not [R6NativeWindow]::Close($w)){throw 'Negative error dialog close failed'}
+     break
+    }
+   }
+   if($errorObserved){break}
+  }
+  Start-Sleep -Milliseconds 500
+ }while([DateTime]::UtcNow -lt $deadline)
+ $console=Console-Text $proc.Id
+ [IO.File]::WriteAllText((Join-Path $Evidence 'console.log'),$console,[Text.UTF8Encoding]::new($false))
+ $count=[regex]::Matches($console,'(?m)^foo_smart_tempo: \[[^\]\r\n]+\] Final Output: ').Count
+ if($Negative){
+  $errorObserved=$errorObserved -or ($console -match '(?im)invalid|unsupported|corrupt|failed|could not|unable|error')
+  if($count -ne 0 -or -not $errorObserved){throw 'Actual negative analysis-error control not proven'}
+ }else{
+  if(-not $completed -or $count -ne $files.Count){throw 'Actual original terminality or results dialog not proven'}
+ }
+ $after=@($files|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
+ $dbAfter=@(Snapshot-Database)
+ Save-Json ([ordered]@{files_before=$before;files_after=$after;metadata_db_before=$dbBefore;metadata_db_after=$dbAfter}) (Join-Path $Evidence 'no-write.json')
+ if(($before|ConvertTo-Json -Depth 8 -Compress) -cne ($after|ConvertTo-Json -Depth 8 -Compress)){throw 'Synthetic media changed'}
+ if(($dbBefore|ConvertTo-Json -Depth 8 -Compress) -cne ($dbAfter|ConvertTo-Json -Depth 8 -Compress)){throw 'Metadata database changed during actual analysis'}
+ Save-Json ([ordered]@{native_result=$true;no_write=$true;terminal_count=$count;negative=[bool]$Negative;error_observed=$errorObserved}) (Join-Path $Evidence 'host-result.json')
+}catch{
+ try{Save-Json @(Describe $proc.Id) (Join-Path $Evidence 'native-windows.json')}catch{}
+ throw
+}finally{
+ try{if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force -ErrorAction Stop}}catch{}
+}

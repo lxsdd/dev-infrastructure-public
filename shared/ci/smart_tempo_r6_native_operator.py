@@ -1,0 +1,395 @@
+"""Orchestrate the original R6 operator on actual disposable hosts.
+Existing verified transport is imported without changing it. No mock log creation.
+Private input/output never becomes an Actions artifact or public log.
+"""
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import traceback
+import zipfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("r6_transport", HERE/"smart_tempo_reference_transport.py")
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+t.admit_context(os.environ)
+RUN = os.environ["GITHUB_RUN_ID"]
+ROOT = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()/("r6-native-"+RUN)
+OUT = ROOT/"results"
+HOST = HERE/"smart_tempo_r6_native_host.ps1"
+MANIFESTS = (
+    "d4cdb1b007a1153b15805f1f1e71ae6e2a659808ef62edcd9e42785ee4691dcb",
+    "05e9e149c342a351514652c4a6ff418397503f611ae825e5686d6313d9948547",
+    "0795b494f36dfd9f718aec65a4dbcc1ac36ed81ddec1db1f3ddcdb41ec6877e9",
+    "547377133409758649378c2417dfc270215c4a68472bd2b9eac37c1eb6555535",
+    "ba8773ca34a4cfc2f402559b9175beee4b476f6f4f0fbbd641e35cacd656dbc3",
+    "2d184be31dc7b6d7259256fa5763aefcb1399260520f5255e57ae146dada988d",
+    "fb44a47d94b7f195bc583fae608b6c51f5b9342fd2cef95231e6038fd027ce10",
+    "ec10ce6831fc741dbe0bfd306d9fe598482b7e0a98e3bde890247eeedd94a366",
+    "c4fc3e2ca1e8c9450da9830358d10df55884ec959b87d59cc26b9dceb5674cf5",
+    "ddc89b1ebfd52326435429736d343fdf30ccc21850d896c0c1d823c168cddf33")
+TERMINAL = re.compile(r"^foo_smart_tempo: \[([^\]\r\n]+)\] Final Output: (.+)$",re.M)
+def need(ok, msg):
+    if not ok: raise RuntimeError(msg)
+def dump(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj,sort_keys=True,ensure_ascii=False,indent=2),encoding="utf-8")
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"),object_pairs_hook=t.unique_object)
+def filehash(path):
+    return t.digest(path.read_bytes())
+def child_env():
+    return {k:v for k,v in os.environ.items()
+            if not any(w in k.upper() for w in ("TOKEN","SECRET","PASSWORD","CREDENTIAL"))
+            and k not in ("GH_HOST","GH_CONFIG_DIR","ST_R6_SPEC","GITHUB_ENV","GITHUB_OUTPUT","GITHUB_PATH","GITHUB_STEP_SUMMARY")}
+def command(args, log, cwd=None, timeout=600):
+    log.parent.mkdir(parents=True,exist_ok=True)
+    with log.open("ab") as f:
+        p = subprocess.run([str(x) for x in args],cwd=cwd,env=child_env(),
+                           stdout=f,stderr=subprocess.STDOUT,timeout=timeout,check=False)
+    need(p.returncode==0,"actual subprocess failed: "+log.name)
+def intake():
+    need(not ROOT.exists(),"existing runner-local execution")
+    ROOT.mkdir()
+    OUT.mkdir()
+    s=t.spec_parse(os.environ.get("ST_R6_SPEC",""))
+    vault=t.GitHub(os.environ.get("ST_R6_VAULT_TOKEN"),ROOT/"vault-gh")
+    target=t.GitHub(os.environ.get("ST_R6_RETURN_TOKEN"),ROOT/"return-gh")
+    t.owner_only(target,t.DEST,False)
+    t.vault_asset(vault,s)
+    data=vault.asset(t.VAULT,s["asset_id"])
+    binding=t.inspect_reference(data,s)
+    t.vault_asset(vault,s)
+    with t.safe_zip(data) as z:
+        pkg=t.unique_member(z,s["package_name"])
+        r6=t.unique_member(z,s["r6_name"])
+    (ROOT/"original.fb2k-component").write_bytes(pkg)
+    op=ROOT/"operator"
+    op.mkdir()
+    with t.safe_zip(r6) as z:
+        # Windows-specific path validation before extracting the exact pinned archive.
+        for item in z.infolist():
+            for part in pathlib.PurePosixPath(item.filename.rstrip("/")).parts:
+                need(not any(c in part for c in '<>:"|?*') and
+                     not re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?",part),
+                     "unsafe archive path")
+        z.extractall(op)
+    with t.safe_zip(pkg) as z:
+        for arch,machine,key in (("x86",0x14c,"win32_sha256"),("x64",0x8664,"x64_sha256")):
+            matches=[z.read(i) for i in z.infolist()
+                     if not i.is_dir() and i.filename.lower().endswith(".dll") and
+                     t.digest(z.read(i))==s[key]]
+            need(len(matches)==1 and t.pe_machine(matches[0])==machine,"DLL identity")
+            dst=ROOT/"dll"/arch/"foo_smart_tempo.dll"
+            dst.parent.mkdir(parents=True)
+            dst.write_bytes(matches[0])
+    roots=[p.parent for p in op.rglob("release_session.py")
+           if (p.parent/"bulk_session.py").is_file() and (p.parent/"release_compare.py").is_file()]
+    need(len(roots)==1,"original R6 CLI inventory")
+    dump(ROOT/"input-binding.json",{"identity":binding,"operator_dir":str(roots[0]),
+         "operator_hashes":{n:filehash(roots[0]/n) for n in ("release_session.py","bulk_session.py","release_compare.py")}})
+    dump(OUT/"state.json",{"schema":1,"status":"INTAKE_PASS","pilot":{},"sealed":{"x86":0,"x64":0},
+                           "verified_original_observations":0,"source_commit":os.environ["GITHUB_SHA"],"run_id":RUN})
+    print("R6_NATIVE_INPUT_ADMISSION=PASS",flush=True)
+def operator(script,args,log,timeout=600):
+    b=load(ROOT/"input-binding.json")
+    root=pathlib.Path(b["operator_dir"])
+    for n,h in b["operator_hashes"].items():
+        need(filehash(root/n)==h,"original operator drift")
+    command([sys.executable,"-B",root/script,*args],log,cwd=root,timeout=timeout)
+def prepare(arch, folder):
+    folder.mkdir(parents=True,exist_ok=True)
+    command(["pwsh","-NoProfile","-NonInteractive","-Sta","-File",HOST,"-Root",ROOT,
+             "-Architecture",arch,"-Mode","Prepare","-Evidence",folder],folder/"prepare.log",timeout=180)
+    state=load(folder/"host.json")
+    need(state["component_sha256"]==load(ROOT/"input-binding.json")["identity"]["win32_sha256" if arch=="x86" else "x64_sha256"],"loaded DLL identity")
+    need(state["no_auto_write"] is True and state["host_version"].startswith("2.26.1"),"native host setting proof")
+    return state
+def measure(arch, folder, files, negative=False):
+    dump(folder/"input-paths.json",[str(p) for p in files])
+    args=["pwsh","-NoProfile","-NonInteractive","-Sta","-File",HOST,"-Root",ROOT,
+          "-Architecture",arch,"-Mode","Measure","-Evidence",folder]
+    if negative: args+=["-Negative"]
+    command(args,folder/"measure.log",timeout=600)
+    result=load(folder/"host-result.json")
+    need(result["no_write"] is True and result["native_result"] is True,"native no-write or result not attested")
+    raw=(folder/"console.log").read_bytes()
+    text=raw.decode("utf-8-sig")
+    found=TERMINAL.findall(text.replace("\r\n","\n"))
+    need(len(found)==result["terminal_count"],"native terminal count disagreement")
+    return found
+def generate(shard):
+    path=ROOT/"measurements"/("shard-%02d"%shard)
+    operator("release_session.py",["generate","--package",ROOT/"original.fb2k-component","--offline-source",
+             "--shard",str(shard),"--output",path],OUT/("generate-%02d.log"%shard),timeout=600)
+    m=path/"input_manifest.json"
+    need(filehash(m)==MANIFESTS[shard],"original shard manifest mismatch")
+    fixtures=load(m)["fixtures"]
+    need(len(fixtures)==40 and len({f["case_id"] for f in fixtures})==40,"original fixture count")
+    for f in fixtures:
+        need(re.fullmatch(r"fixture_[0-9]{3}\.wav",f["file"]) is not None,"original fixture name")
+        need(filehash(path/"inputs"/f["file"])==f["wav_sha256"],"original WAV identity")
+    return path,fixtures
+def style_for(events,files):
+    labels=[label for label,value in events]
+    need(len(labels)==len(files) and len(set(labels))==len(files),"actual native terminal labels not unique")
+    methods={"filename":lambda p:p.name,"stem":lambda p:p.stem,"absolute":lambda p:str(p)}
+    styles=[name for name,fn in methods.items() if set(labels)=={fn(p) for p in files}]
+    need(len(styles)==1,"actual terminal label scheme not uniquely observed")
+    return styles[0]
+def labels_for(style,files):
+    fn={"filename":lambda p:p.name,"stem":lambda p:p.stem,"absolute":lambda p:str(p)}[style]
+    return [fn(p) for p in files]
+def filled_template(template,fixtures,labels):
+    """Preserve the actual original template shape; no guessed label bindings."""
+    ids=[f["case_id"] for f in fixtures]
+    files=[f["file"] for f in fixtures]
+    by_id=dict(zip(ids,labels))
+    by_file=dict(zip(files,labels))
+    def fill(obj):
+        if isinstance(obj,dict):
+            if set(obj)==set(ids) and all(v is None or isinstance(v,str) for v in obj.values()):
+                return {k:by_id[k] for k in obj}
+            if set(obj)==set(files) and all(v is None or isinstance(v,str) for v in obj.values()):
+                return {k:by_file[k] for k in obj}
+            if "labels" in obj:
+                out=dict(obj);out["labels"]=fill(obj["labels"]);return out
+        if isinstance(obj,list) and len(obj)==40 and all(isinstance(row,dict) and "case_id" in row for row in obj):
+            need({row["case_id"] for row in obj}==set(ids),"original labels inventory")
+            out=[]
+            for row in obj:
+                choices=[k for k in ("label","console_label","log_label") if k in row]
+                need(len(choices)==1,"original label field not explicit")
+                out.append(dict(row,**{choices[0]:by_id[row["case_id"]]}))
+            return out
+        raise RuntimeError("unrecognized original labels template; no guessed binding")
+    return fill(template)
+def execute():
+    need(not any(os.environ.get(k) for k in ("ST_R6_VAULT_TOKEN","ST_R6_SPEC","ST_R6_RETURN_TOKEN","GH_TOKEN","GITHUB_TOKEN")),"secret present during native execution")
+    state=load(OUT/"state.json")
+    state["status"]="NATIVE_PILOT_STARTED"
+    dump(OUT/"state.json",state)
+    try:
+        operator("release_compare.py",["verify","--package",ROOT/"original.fb2k-component"],OUT/"verify.log")
+        first,fixtures=generate(0)
+        files=[first/"inputs"/f["file"] for f in fixtures[:2]]
+        settings={}
+        styles={}
+        for arch in ("x86","x64"):
+            folder=OUT/"pilot"/arch/"positive"
+            h=prepare(arch,folder)
+            found=measure(arch,folder,files)
+            styles[arch]=style_for(found,files)
+            settings[arch]=(folder/"settings.json").read_bytes()
+            # A separate genuine malformed synthetic input, never a simulated event.
+            neg=OUT/"pilot"/arch/"negative"
+            nh=prepare(arch,neg)
+            need((neg/"settings.json").read_bytes()==settings[arch],"pilot settings drift")
+            invalid=ROOT/("invalid-"+arch+".wav")
+            invalid.write_bytes(b"R6 deliberately malformed synthetic audio\n")
+            events=measure(arch,neg,[invalid],negative=True)
+            need(not events,"analysis error incorrectly counted as a terminal observation")
+            state["pilot"][arch]={"positive":"PASS","negative":"PASS","no_write":"PASS",
+                 "label_style":styles[arch],"host_version":h["host_version"],"settings_sha256":t.digest(settings[arch])}
+            dump(OUT/"state.json",state)
+            print("R6_NATIVE_PILOT_ARCH=PASS "+arch,flush=True)
+        need(settings["x86"]==settings["x64"],"observed settings differ between architectures")
+        state["status"]="NATIVE_BATCH_STARTED"
+        dump(OUT/"state.json",state)
+        print("R6_NATIVE_BOTH_PILOTS=PASS; ORIGINAL_BATCH_STARTED",flush=True)
+        ids=set()
+        for shard in range(10):
+            path,fixtures=(first,load(first/"input_manifest.json")["fixtures"]) if shard==0 else generate(shard)
+            need(not (ids & {f["case_id"] for f in fixtures}),"duplicate original case")
+            ids.update(f["case_id"] for f in fixtures)
+            files=[path/"inputs"/f["file"] for f in fixtures]
+            template=load(path/"labels-template.json")
+            for arch in ("x86","x64"):
+                ev=OUT/("shard-%02d"%shard)/arch
+                host=prepare(arch,ev)
+                need((ev/"settings.json").read_bytes()==settings[arch],"actual settings drift")
+                labels=labels_for(styles[arch],files)
+                need(len(set(labels))==40,"duplicate original label")
+                label_file=ev/"labels.json"
+                dump(label_file,filled_template(template,fixtures,labels))
+                session=path/arch
+                common=["--package",ROOT/"original.fb2k-component","--manifest",path/"input_manifest.json","--session",session]
+                hostargs=["--dll",host["dll"],"--host",host["exe"],"--settings",ev/"settings.json"]
+                operator("release_session.py",["begin",*common,"--offline-source",*hostargs,
+                         "--arch",arch,"--labels",label_file,"--host-version",host["host_version"]],ev/"begin.log")
+                events=measure(arch,ev,files)
+                need(len(events)==40 and set(x[0] for x in events)==set(labels),"actual native terminal inventory")
+                operator("bulk_session.py",["inspect",*common,"--console",ev/"console.log"],ev/"inspect.log")
+                operator("bulk_session.py",["seal",*common,*hostargs,"--console",ev/"console.log",
+                         "--operator-completed-isolated-run"],ev/"seal.log")
+                need((session/"bulk-final.json").is_file() and (session/"bulk-console.log").read_bytes()==(ev/"console.log").read_bytes(),"original R6 seal or raw log mismatch")
+                for f in session.rglob("*"):
+                    if f.is_file():
+                        need(f.suffix.lower() in (".json",".log",".txt",".csv"),"unexpected session output")
+                        dst=ev/"sealed"/f.relative_to(session)
+                        dst.parent.mkdir(parents=True,exist_ok=True)
+                        shutil.copyfile(f,dst)
+                state["sealed"][arch]+=40
+                state["verified_original_observations"]=sum(state["sealed"].values())
+                dump(OUT/"state.json",state)
+                print("R6_NATIVE_SEALED_COUNT="+str(state["verified_original_observations"]),flush=True)
+            shutil.copyfile(path/"input_manifest.json",OUT/("shard-%02d"%shard)/"input_manifest.json")
+            operator("bulk_session.py",["compare","--package",ROOT/"original.fb2k-component","--manifest",path/"input_manifest.json",
+                     "--session-x86",path/"x86","--session-x64",path/"x64","--output",OUT/("shard-%02d-report.json"%shard)],OUT/("compare-%02d.log"%shard))
+        need(len(ids)==400 and state["sealed"]=={"x86":400,"x64":400},"incomplete original matrix")
+        operator("bulk_session.py",["compare-all","--package",ROOT/"original.fb2k-component","--root",ROOT/"measurements",
+                 "--output",OUT/"report-400.json"],OUT/"compare-all.log",timeout=600)
+        need((OUT/"report-400.json").is_file(),"original full report missing")
+        state.update(status="COMPLETE",report_sha256=filehash(OUT/"report-400.json"))
+        dump(OUT/"state.json",state)
+        print("R6_ACTUAL_NATIVE_ORIGINAL_OBSERVATIONS=800",flush=True)
+    except Exception as exc:
+        state["status"]="NATIVE_EXECUTION_INCOMPLETE"
+        # This executes without credentials. Keep concise diagnostic text and
+        # command log tails only in the authenticated draft receipt.
+        trace=traceback.format_exc()
+        match=re.search(r"actual subprocess failed: ([A-Za-z0-9.-]+\.log)",str(exc))
+        logs=[p for p in OUT.rglob("*.log") if match and p.name==match.group(1)]
+        state["failure_diagnosis"]={"traceback":trace[-5000:],
+            "command_log_tails":{p.relative_to(OUT).as_posix():p.read_text(encoding="utf-8-sig",errors="replace")[-3500:] for p in logs[-2:]}}
+        # Include only owned-host UI diagnostics in the protected receipt.
+        # This avoids a second diagnostic job if a real native step fails.
+        ui={}
+        for name in ("native-windows.json","preferences-tree.json"):
+            for p in list(OUT.rglob(name))[-2:]:
+                ui[p.relative_to(OUT).as_posix()]=p.read_text(encoding="utf-8-sig",errors="replace")[:6000]
+        state["failure_diagnosis"]["native_ui"]=ui
+        dump(OUT/"state.json",state)
+        (OUT/"private-execution-error.txt").write_text(trace,encoding="utf-8")
+        print("R6_NATIVE_EXECUTION_INCOMPLETE; protected evidence will be returned",flush=True)
+        raise
+def deliver():
+    state=load(OUT/"state.json")
+    binding=load(ROOT/"input-binding.json")
+    state["input_identity"]=binding["identity"]
+    state["operator_hashes"]=binding["operator_hashes"]
+    dump(OUT/"state.json",state)
+    output=ROOT/"reference-native-results.zip"
+    with zipfile.ZipFile(output,"x",zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(OUT.rglob("*")):
+            if f.is_file():
+                need(f.suffix.lower() in (".json",".log",".txt",".csv"),"private output inventory refusal")
+                z.write(f,f.relative_to(OUT).as_posix())
+    data=output.read_bytes()
+    need(len(data)<=t.MAX_BYTES,"private output size limit")
+    with t.safe_zip(data) as z:
+        need("state.json" in z.namelist(),"output state absent")
+    api=t.GitHub(os.environ.get("ST_R6_RETURN_TOKEN"),ROOT/"return-gh")
+    prefix="repos/"+t.DEST
+    tag="smart-tempo-r6-native-"+RUN
+    name=output.name
+    t.owner_only(api,t.DEST,False)
+    need(not any(x["tag_name"]==tag for x in api.pages(prefix+"/releases?per_page=100")),"existing output draft")
+    need(not api.json(prefix+"/git/matching-refs/tags/"+tag),"unexpected tag")
+    summary={"run_id":RUN,"source_commit":os.environ["GITHUB_SHA"],"status":state["status"],
+             "pilot":state["pilot"],"sealed":state["sealed"],"verified_original_observations":state["verified_original_observations"],
+             "archive_sha256":t.digest(data),"archive_size":len(data),"report_sha256":state.get("report_sha256"),
+             "scope":"original R6 native results only; incomplete is not a reference"}
+    if state.get("failure_diagnosis"): summary["failure_diagnosis"]=state["failure_diagnosis"]
+    body="PRIVATE OWNER ONLY — never publish.\n"+json.dumps(summary,sort_keys=True,indent=2)
+    rid=None
+    try:
+        created=json.loads(api.raw("--method","POST",prefix+"/releases","-f","tag_name="+tag,
+              "-f","target_commitish="+os.environ["GITHUB_SHA"],"-f","name=Smart Tempo R6 native original reference (private)",
+              "-f","body="+body,"-F","draft=true","-F","prerelease=false"))
+        rid=created["id"]
+        path=t.release_path(t.DEST,rid)
+        current=api.json(path)
+        need(current["draft"] is True and current["tag_name"]==tag and not current["assets"],"draft admission")
+        t.denied("https://api.github.com/"+path,"application/vnd.github+json")
+        t.owner_only(api,t.DEST,False)
+        url="https://uploads.github.com/"+path+"/assets?name="+name
+        need(current["upload_url"].split("{",1)[0]+"?name="+name==url,"upload endpoint")
+        a=json.loads(api.raw("--method","POST",url,"-H","Content-Type: application/octet-stream","--input",str(output)))
+        current=api.json(path)
+        need(current["draft"] is True and not current.get("published_at") and len(current["assets"])==1 and
+             current["assets"][0]["id"]==a["id"] and a["name"]==name and a["size"]==len(data) and
+             a["digest"]=="sha256:"+t.digest(data),"private result asset identity")
+        need(api.asset(t.DEST,a["id"])==data,"private result byte readback")
+        t.anonymous_asset(t.DEST,rid,a)
+        t.owner_only(api,t.DEST,False)
+        need(not api.json(prefix+"/git/matching-refs/tags/"+tag),"unexpected public tag")
+        print("R6_NATIVE_CONFIDENTIAL_RESULT_READBACK=PASS",flush=True)
+    except Exception:
+        if rid is not None:
+            api.raw("--method","DELETE",t.release_path(t.DEST,rid))
+            need(not any(x["id"]==rid for x in api.pages(prefix+"/releases?per_page=100")),"failed draft cleanup")
+        raise
+def diagnose():
+    # Recover the actual failure from the existing confidential receipt only.
+    # No new native execution, original intake, public log content, or transport test.
+    import tempfile
+    request=load(HERE.parents[1]/"qa"/"smart-tempo-210-reference-request.json")
+    previous=str(request.get("diagnostic_run_id",""))
+    need(re.fullmatch(r"[0-9]+",previous) is not None,"diagnostic run identity")
+    with tempfile.TemporaryDirectory(prefix="r6-diagnosis-") as tmp:
+        api=t.GitHub(os.environ.get("ST_R6_RETURN_TOKEN"),pathlib.Path(tmp))
+        prefix="repos/"+t.DEST
+        t.owner_only(api,t.DEST,False)
+        run=api.json(prefix+"/actions/runs/"+previous)
+        need(run["status"]=="completed" and run["conclusion"]=="failure" and run["head_branch"]=="qa/smart-tempo-210-r6-reference","failed native run identity")
+        tag="smart-tempo-r6-native-"+previous
+        releases=[r for r in api.pages(prefix+"/releases?per_page=100") if r["tag_name"]==tag]
+        need(len(releases)==1,"diagnostic draft inventory")
+        r=api.json(t.release_path(t.DEST,releases[0]["id"]))
+        need(r["draft"] is True and not r.get("published_at") and len(r["assets"])==1,"diagnostic draft admission")
+        heading,raw=r["body"].split("\n",1)
+        need(heading=="PRIVATE OWNER ONLY — never publish.","diagnostic scope")
+        summary=json.loads(raw,object_pairs_hook=t.unique_object)
+        need(summary["status"]=="NATIVE_EXECUTION_INCOMPLETE" and summary["run_id"]==previous and summary["source_commit"]==run["head_sha"],"diagnostic receipt binding")
+        a=r["assets"][0]
+        need(a["name"]=="reference-native-results.zip" and a["size"]==summary["archive_size"] and a["digest"]=="sha256:"+summary["archive_sha256"],"diagnostic asset binding")
+        data=api.asset(t.DEST,a["id"])
+        need(len(data)==a["size"] and t.digest(data)==summary["archive_sha256"],"diagnostic bytes")
+        t.anonymous_asset(t.DEST,r["id"],a)
+        with t.safe_zip(data) as z:
+            names=z.namelist()
+            err=z.read("private-execution-error.txt").decode("utf-8-sig")
+            # Execution ran without credentials, using only synthetic inputs.
+            # Persist the existing traceback and a bounded tail of its failing
+            # command log in the private draft metadata, not the public logs.
+            trace=err[-5000:]
+            logs=[n for n in names if n.endswith(".log") and not n.endswith("console.log") and not n.endswith("bulk-console.log")]
+            match=re.search(r"actual subprocess failed: ([A-Za-z0-9.-]+\.log)",err)
+            selected=[n for n in logs if match and pathlib.PurePosixPath(n).name==match.group(1)]
+            if not selected:
+                selected=logs[-2:]
+            tails={n:z.read(n).decode("utf-8-sig",errors="replace")[-3500:] for n in selected[-2:]}
+            diag={"run_id":previous,"traceback":trace,"command_log_tails":tails,"evidence_sha256":t.digest(data)}
+        summary["failure_diagnosis"]=diag
+        body=heading+"\n"+json.dumps(summary,sort_keys=True,indent=2)
+        updated=api.json(t.release_path(t.DEST,r["id"]),"--method","PATCH","-f","body="+body)
+        need(updated["draft"] is True and updated["body"]==body and len(updated["assets"])==1 and updated["assets"][0]["id"]==a["id"],"diagnostic metadata readback")
+        t.anonymous_asset(t.DEST,r["id"],a)
+        t.owner_only(api,t.DEST,False)
+        print("R6_NATIVE_PRIOR_FAILURE_DIAGNOSIS_AVAILABLE=PASS",flush=True)
+
+def cleanup():
+    if not ROOT.exists(): return
+    command(["pwsh","-NoProfile","-NonInteractive","-File",HOST,"-Root",ROOT,
+             "-Architecture","x86","-Mode","Cleanup","-Evidence",OUT],ROOT/"cleanup.log",timeout=30)
+    shutil.rmtree(ROOT)
+    need(not ROOT.exists(),"native temp cleanup")
+    print("R6_NATIVE_TEMP_CLEANUP=PASS",flush=True)
+if __name__=="__main__":
+    try:
+        modes={"diagnose":diagnose,"intake":intake,"execute":execute,"return":deliver,"cleanup":cleanup}
+        need(len(sys.argv)==2 and sys.argv[1] in modes,"mode")
+        modes[sys.argv[1]]()
+    except Exception as e:
+        # No raw response, log, path, archive content, or secret in public logs.
+        print("R6_NATIVE_STAGE_FAILED="+(sys.argv[1] if len(sys.argv)==2 and sys.argv[1] in ("diagnose","intake","execute","return","cleanup") else "unknown"),file=sys.stderr)
+        if isinstance(e,t.Refusal): print(t.safe_failure(e),file=sys.stderr)
+        sys.exit(1)

@@ -280,11 +280,57 @@ function Snapshot-Database{
  if($files.Count -eq 0){throw 'No actual metadata database to verify'}
  return @($files|ForEach-Object{[ordered]@{path=[IO.Path]::GetRelativePath($target,$_.FullName);size=$_.Length;sha256=(SHA $_.FullName)}})
 }
+function Find-Console([uint32]$id,[int]$seconds){
+ $until=[DateTime]::UtcNow.AddSeconds($seconds)
+ do{
+  $windows=@(Windows $id '^(?:foobar2000\s*[-:]\s*)?Console(?:\s*[-:]\s*foobar2000(?:\s+v[0-9.]+)?)?$')
+  if($windows.Count -gt 1){throw 'Ambiguous original console window'}
+  if($windows.Count -eq 1){return $windows[0]}
+  Start-Sleep -Milliseconds 250
+ }while([DateTime]::UtcNow -lt $until)
+ return [IntPtr]::Zero
+}
+function Invoke-ObservedConsoleMenu([uint32]$id){
+ # Only the documented View menu and an actually observed Console item
+ # of the isolated original host are eligible. No blind menu selection.
+ $main=(Get-Process -Id $id).MainWindowHandle
+ if($main -eq [IntPtr]::Zero -or -not [R6NativeWindow]::FocusOwned($main,$id)){return $false}
+ [Windows.Forms.SendKeys]::SendWait('%v')
+ Start-Sleep -Milliseconds 500
+ $rootEl=[System.Windows.Automation.AutomationElement]::RootElement
+ $owner=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$id)
+ $kind=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::MenuItem)
+ $cond=[System.Windows.Automation.AndCondition]::new($owner,$kind)
+ $menus=$rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond)
+ $inventory=@(foreach($m in $menus){$m.Current.Name})
+ Save-Json $inventory (Join-Path $Evidence 'console-menu.json')
+ $matches=@($menus|Where-Object{($_.Current.Name -replace '&','' -replace '\t.*$','') -ceq 'Console' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+ if($matches.Count -ne 1){return $false}
+ $invoke=$null
+ if(-not $matches[0].TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){return $false}
+ $invoke.Invoke()
+ return $true
+}
 function Console-Text([uint32]$id){
- $existing=@(Windows $id '^Console$')
- if($existing.Count -eq 0){Forward '/command:"View/Console"'}
- $w=Wait-Window $id '^Console$' 15
- $copy=@(Button $w '^&?Copy(?: all)?$')
+ $w=Find-Console $id 1
+ $attempts=[Collections.Generic.List[object]]::new()
+ # foobar2000's command-line guide explicitly documents /command:Console.
+ # Check the result before attempting another command, to avoid toggling.
+ foreach($command in @('/command:Console','/command:"View/Console"')){
+  if($w -ne [IntPtr]::Zero){break}
+  Forward $command
+  $w=Find-Console $id 5
+  $attempts.Add(@{command=$command;found=($w -ne [IntPtr]::Zero);windows=@(Describe $id)})
+  Save-Json @($attempts.ToArray()) (Join-Path $Evidence 'console-open.json')
+ }
+ if($w -eq [IntPtr]::Zero){
+  $invoked=Invoke-ObservedConsoleMenu $id
+  $w=Find-Console $id 8
+  $attempts.Add(@{command='observed View/Console menu';invoked=$invoked;found=($w -ne [IntPtr]::Zero);windows=@(Describe $id)})
+  Save-Json @($attempts.ToArray()) (Join-Path $Evidence 'console-open.json')
+ }
+ if($w -eq [IntPtr]::Zero){throw 'Original console not observed after documented command and actual menu discovery'}
+ $copy=@(Button $w '^&?Copy(?: all)?(?: to clipboard)?$')
  if($copy.Count -eq 1){
   [Windows.Forms.Clipboard]::SetText('R6_NATIVE_CLIPBOARD_SENTINEL')
   if(-not [R6NativeWindow]::Click($copy[0])){throw 'Console copy failed'}
@@ -292,7 +338,7 @@ function Console-Text([uint32]$id){
   $text=[Windows.Forms.Clipboard]::GetText()
   if($text -and $text -cne 'R6_NATIVE_CLIPBOARD_SENTINEL'){return $text}
  }
- $texts=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -match '^(Edit|RichEdit|RICHEDIT)' }|ForEach-Object{[R6NativeWindow]::Text($_)}|Where-Object{$_})
+ $texts=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -match '^(Edit|RichEdit|RICHEDIT|ATL:Edit)' }|ForEach-Object{[R6NativeWindow]::Text($_)}|Where-Object{$_})
  if($texts.Count -ne 1){throw 'Full native console export unavailable'}
  return [string]$texts[0]
 }

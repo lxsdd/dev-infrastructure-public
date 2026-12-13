@@ -172,6 +172,22 @@ def filled_template(template,fixtures,labels):
             return out
         raise RuntimeError("unrecognized original labels template; no guessed binding")
     return fill(template)
+def failed_audit_console(error):
+    # Only the exact failed synthetic batch session is eligible.
+    match=re.search(r"actual subprocess failed: (shard-0[0-9]/(?:x86|x64)/(?:inspect|seal)\.log)(?:\s|$)",error)
+    return match.group(1).rsplit("/",1)[0]+"/console.log" if match else None
+
+def terminal_evidence(raw, source):
+    # Read-only diagnostic projection, never used to satisfy the original auditor.
+    text=raw.decode("utf-8-sig",errors="strict")
+    rows=[line for line in text.splitlines() if
+          re.match(r"^foo_smart_tempo: \[[^\]\r\n]+\] Final Output: ",line)]
+    stats=[line for line in text.splitlines() if line.startswith("foo_smart_tempo: [Worker Stats]")]
+    return {"source":source,"console_sha256":t.digest(raw),
+            "terminal_count":len(rows),"worker_record_count":len(stats),
+            "terminal_rows":rows[:40],"worker_records":stats[:2],
+            "complete_projection":len(rows)<=40 and len(stats)<=2}
+
 def execute():
     need(not any(os.environ.get(k) for k in ("ST_R6_VAULT_TOKEN","ST_R6_SPEC","ST_R6_RETURN_TOKEN","GH_TOKEN","GITHUB_TOKEN")),"secret present during native execution")
     state=load(OUT/"state.json")
@@ -274,6 +290,14 @@ def execute():
             for p in list(OUT.rglob(name))[-2:]:
                 ui[p.relative_to(OUT).as_posix()]=p.read_text(encoding="utf-8-sig",errors="replace")[:6000]
         state["failure_diagnosis"]["native_ui"]=ui
+        console=failed_audit_console(str(exc))
+        if console and (OUT/console).is_file():
+            try:
+                raw=(OUT/console).read_bytes()
+                if len(raw)<=8_000_000:
+                    state["failure_diagnosis"]["audit_terminal_evidence"]=terminal_evidence(raw,console)
+            except (OSError,UnicodeError):
+                state["failure_diagnosis"]["audit_terminal_evidence_error"]="EXISTING_CONSOLE_READ_FAILED"
         dump(OUT/"state.json",state)
         (OUT/"private-execution-error.txt").write_text(trace,encoding="utf-8")
         print("R6_NATIVE_EXECUTION_INCOMPLETE; protected evidence will be returned",flush=True)
@@ -381,10 +405,27 @@ def diagnose():
             tails={n:z.read(n).decode("utf-8-sig",errors="replace")[-3500:] for n in selected[-3:]}
             diag=dict(summary.get("failure_diagnosis",{}))
             diag.update(run_id=previous,traceback=trace,command_log_tails=tails,evidence_sha256=t.digest(data))
+            console=failed_audit_console(err)
+            if console:
+                need(console in names,"failed session console missing")
+                need(z.getinfo(console).file_size<=8_000_000,"diagnostic console too large")
+                diag["audit_terminal_evidence"]=terminal_evidence(z.read(console),console)
         summary["failure_diagnosis"]=diag
         body=heading+"\n"+json.dumps(summary,sort_keys=True,indent=2)
-        updated=api.json(t.release_path(t.DEST,r["id"]),"--method","PATCH","-f","body="+body)
-        need(updated["draft"] is True and updated["body"]==body and len(updated["assets"])==1 and updated["assets"][0]["id"]==a["id"],"diagnostic metadata readback")
+        payload=pathlib.Path(tmp)/"diagnostic-body.json"
+        payload.write_text(json.dumps({"body":body},ensure_ascii=False),encoding="utf-8")
+        need(len(body)<=60000,"diagnostic metadata body too large")
+        api.json(t.release_path(t.DEST,r["id"]),"--method","PATCH","--input",str(payload))
+        # Verify the durable GET result, not a possibly partial PATCH response.
+        updated=api.json(t.release_path(t.DEST,r["id"]))
+        need(updated["draft"] is True and not updated.get("published_at") and
+             updated["tag_name"]==tag and len(updated["assets"])==1 and
+             updated["assets"][0]["id"]==a["id"] and
+             updated["assets"][0]["digest"]==a["digest"] and
+             updated["assets"][0]["size"]==a["size"],"diagnostic asset readback")
+        actual_heading,actual_body=updated["body"].split("\n",1)
+        need(actual_heading==heading and json.loads(actual_body,object_pairs_hook=t.unique_object)==summary,
+             "diagnostic metadata readback")
         t.anonymous_asset(t.DEST,r["id"],a)
         t.owner_only(api,t.DEST,False)
         print("R6_NATIVE_PRIOR_FAILURE_DIAGNOSIS_AVAILABLE=PASS",flush=True)

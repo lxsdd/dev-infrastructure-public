@@ -1,0 +1,117 @@
+name: Smart Tempo 2.1.0 R6 public Windows route preflight
+# Source-only infrastructure qualification. No original DLL, R6 private archive,
+# personal inputs, raw reference measurements, credentials, output uploads or cache.
+# This is not R6 original execution. Use the existing R6 operator after admission.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/smart-tempo-210-r6-reference.yml'
+permissions:
+  contents: read
+concurrency:
+  group: smart-tempo-210-r6-reference-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  public-r6-host-and-input-preflight:
+    if: github.repository == 'lxsdd/dev-infrastructure-public' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/smart-tempo-210-r6-reference'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact historical public synthetic generator source only
+        uses: actions/checkout@v4
+        with:
+          repository: lxsdd/foo_smart_tempo-public
+          ref: 24f5fb0f751777d9111262fe783a1f7ba735fb30
+          persist-credentials: false
+      - name: Verify generator source tree and immutable original blobs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((& git rev-parse HEAD).Trim() -cne '24f5fb0f751777d9111262fe783a1f7ba735fb30') { throw 'Source mismatch' }
+          if ((& git rev-parse 'HEAD^{tree}').Trim() -cne '7bc194075270ee19105f47b20f9314cbd08cbc32') { throw 'Tree mismatch' }
+          if ((& git rev-parse 'HEAD:tools/music_matrix_native.py').Trim() -cne '3e3ff5fd909bed5b2fce200e8f20b335d3b9b3bb') { throw 'Generator blob mismatch' }
+          if ((& git rev-parse 'HEAD:tools/music_matrix_v1.py').Trim() -cne 'ccf085c96b913d73763d39c6cc66edd7f83c868d') { throw 'Generator blob mismatch' }
+          if ((& git rev-parse 'HEAD:tools/generate_smart_tempo_v3_corpus.py').Trim() -cne 'e69d726eeef1d964757226f105ccd2b66f81f991') { throw 'Generator blob mismatch' }
+          Write-Host 'R6_PUBLIC_GENERATOR_SOURCE=PASS'
+      - name: Set up Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RUNNER_TOOL_CACHE)) { throw 'Runner tool cache is unavailable' }
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_PATH)) { throw 'GITHUB_PATH is unavailable' }
+          $pythonRoot = Join-Path $env:RUNNER_TOOL_CACHE 'Python'
+          if (-not (Test-Path -LiteralPath $pythonRoot -PathType Container)) { throw "Preinstalled Python tool cache is missing: $pythonRoot" }
+          $candidates = @(Get-ChildItem -LiteralPath $pythonRoot -Directory | Where-Object { $_.Name -match '^3\.13\.\d+$' } | Sort-Object { [version]($_.Name) } -Descending)
+          foreach ($candidate in $candidates) {
+            $exe = Join-Path $candidate.FullName 'x64/python.exe'
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+            $version = ((& $exe -I -c 'import sys; print("%d.%d" % sys.version_info[:2])') | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $version -ceq '3.13') {
+              $pythonDir = Split-Path -Parent $exe
+              Add-Content -LiteralPath $env:GITHUB_PATH -Value $pythonDir
+              Add-Content -LiteralPath $env:GITHUB_ENV -Value "V3_PYTHON_EXE=$exe"
+              Write-Host "SMART_TEMPO_PYTHON_EXE=$exe"
+              Write-Host "SMART_TEMPO_PYTHON_VERSION=$((& $exe --version) -join '')"
+              $selected = $true
+              break
+            }
+          }
+          if (-not $selected) { throw 'No preinstalled x64 Python 3.13 interpreter was found; refusing downloads or version fallback' }
+      - name: Verify original isolated Win32 foobar2000 host
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@35369054c56f4c6ccb2f802944e9675852fd35ec
+        with:
+          architecture: Win32
+      - name: Verify original isolated x64 foobar2000 host
+        uses: lxsdd/dev-infrastructure-public/.github/actions/foobar-host-smoke@35369054c56f4c6ccb2f802944e9675852fd35ec
+        with:
+          architecture: x64
+      - name: Reproduce the original public R6 synthetic 400-case input contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ('r6-input-preflight-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          try {
+            $tmp = Join-Path $root 'basis'
+            $refs = Join-Path $root 'references.json'
+            $header = Join-Path $root 'input.hpp'
+            $music = Join-Path $root 'music'
+            & $env:V3_PYTHON_EXE tools/generate_smart_tempo_v3_corpus.py $tmp --references $refs --header $header
+            if ($LASTEXITCODE -ne 0) { throw 'Original generator failed' }
+            & $env:V3_PYTHON_EXE tools/music_matrix_native.py --root $music --frozen (Join-Path $tmp 'input_manifest.json') --header $header --two-batches
+            if ($LASTEXITCODE -ne 0) { throw 'Original shard generator failed' }
+            $expected = @(
+              'd4cdb1b007a1153b15805f1f1e71ae6e2a659808ef62edcd9e42785ee4691dcb',
+              '05e9e149c342a351514652c4a6ff418397503f611ae825e5686d6313d9948547',
+              '0795b494f36dfd9f718aec65a4dbcc1ac36ed81ddec1db1f3ddcdb41ec6877e9',
+              '547377133409758649378c2417dfc270215c4a68472bd2b9eac37c1eb6555535',
+              'ba8773ca34a4cfc2f402559b9175beee4b476f6f4f0fbbd641e35cacd656dbc3',
+              '2d184be31dc7b6d7259256fa5763aefcb1399260520f5255e57ae146dada988d',
+              'fb44a47d94b7f195bc583fae608b6c51f5b9342fd2cef95231e6038fd027ce10',
+              'ec10ce6831fc741dbe0bfd306d9fe598482b7e0a98e3bde890247eeedd94a366',
+              'c4fc3e2ca1e8c9450da9830358d10df55884ec959b87d59cc26b9dceb5674cf5',
+              'ddc89b1ebfd52326435429736d343fdf30ccc21850d896c0c1d823c168cddf33'
+            )
+            $seen = [Collections.Generic.HashSet[string]]::new()
+            foreach ($shard in 0..9) {
+              $dir = Join-Path $music ('shard-{0:D2}' -f $shard)
+              $manifest = Join-Path $dir 'input_manifest.json'
+              if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected[$shard]) { throw 'Original historical public manifest mismatch' }
+              $m = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+              if ($m.shard -ne $shard -or $m.fixtures.Count -ne 40) { throw 'Case inventory mismatch' }
+              foreach ($f in $m.fixtures) {
+                if ($f.file -cnotmatch '^fixture_[0-9]{3}\.wav$' -or -not $seen.Add($f.case_id)) { throw 'Duplicate or invalid case' }
+                if ((Get-FileHash -LiteralPath (Join-Path (Join-Path $dir 'inputs') $f.file) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $f.wav_sha256) { throw 'WAV hash mismatch' }
+              }
+            }
+            if ($seen.Count -ne 400) { throw 'Original input coverage incomplete' }
+            Write-Host 'R6_PUBLIC_INPUT_MANIFESTS=PASS 10/10; WAV identities 400/400'
+            Write-Host 'ORIGINAL_210_EXECUTION=NOT_RUN; ORIGINAL_OBSERVATIONS=0'
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $root) { throw 'Synthetic cleanup failed' }
+          }
+          Write-Host 'R6_PUBLIC_TEMP_CLEANUP=PASS'
+      # No source builds, historical Legacy comparator, original binary transport,
+      # R6 operator changes, reference results, artifact uploads or releases.

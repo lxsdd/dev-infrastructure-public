@@ -136,12 +136,21 @@ def admit_resume(api,request):
     need(a["id"]==RESUME_ASSET and a["name"]=="reference-native-results.zip" and
          a["size"]==RESUME_SIZE and a["digest"]=="sha256:"+RESUME_SHA256,"resume asset identity")
     print("R6_RESUME_STAGE=SUMMARY_IDENTITY",flush=True)
+    # Accept only CRLF vs LF serialization, never a different heading.
     heading,body=release["body"].split("\n",1)
+    need(heading.removesuffix("\r")=="PRIVATE OWNER ONLY — never publish.","resume heading binding")
+    print("R6_RESUME_SUMMARY_FIELD=HEADING",flush=True)
     summary=json.loads(body,object_pairs_hook=t.unique_object)
-    need(heading=="PRIVATE OWNER ONLY — never publish." and summary["source_commit"]==RESUME_HEAD and
-         summary["run_id"]==str(RESUME_RUN) and summary["archive_sha256"]==RESUME_SHA256 and
-         summary["archive_size"]==RESUME_SIZE and summary["verified_original_observations"]==560 and
-         summary["sealed"]=={"x86":280,"x64":280} and summary["status"]=="NATIVE_EXECUTION_INCOMPLETE","resume summary binding")
+    expected_summary={"source_commit":RESUME_HEAD,"run_id":str(RESUME_RUN),
+                      "archive_sha256":RESUME_SHA256,"archive_size":RESUME_SIZE,
+                      "verified_original_observations":560,"sealed":{"x86":280,"x64":280},
+                      "status":"NATIVE_EXECUTION_INCOMPLETE"}
+    # Report only fixed field names and equality, never private actual values.
+    checks={key:type(summary.get(key)) is type(expected) and summary.get(key)==expected
+            for key,expected in expected_summary.items()}
+    for key,ok in checks.items():
+        print("R6_RESUME_SUMMARY_FIELD="+key+":"+("PASS" if ok else "FAIL"),flush=True)
+    need(all(checks.values()),"resume summary binding")
     print("R6_RESUME_STAGE=ARCHIVE_READBACK",flush=True)
     data=api.asset(t.DEST,RESUME_ASSET)
     need(len(data)==RESUME_SIZE and t.digest(data)==RESUME_SHA256,"resume actual bytes")

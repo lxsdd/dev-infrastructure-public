@@ -110,7 +110,16 @@ function Quote-Arg([string]$value){
  return '"'+$value+'"'
 }
 $arch=if($Architecture -eq 'x86'){'Win32'}else{'x64'}
-$target=Join-Path $rootFull ('host-'+$Architecture)
+# Every positive, negative and shard observation uses a fresh portable host.
+# Cache only the verified installer bytes; never inherit a terminated profile.
+$evidenceFull=[IO.Path]::GetFullPath($Evidence)
+$resultsRoot=Join-Path $rootFull 'results'
+if(-not $evidenceFull.StartsWith($resultsRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Unexpected session evidence root'}
+$session=[IO.Path]::GetRelativePath($resultsRoot,$evidenceFull).Replace('\','/')
+$pilotPattern='^pilot/'+$Architecture+'/(positive|negative)$'
+$shardPattern='^shard-0[0-9]/'+$Architecture+'$'
+if($session -cnotmatch $pilotPattern -and $session -cnotmatch $shardPattern){throw 'Unexpected native session identity'}
+$target=Join-Path $rootFull ('host-'+$session.Replace('/','-'))
 $exe=Join-Path $target 'foobar2000.exe'
 $dll=Join-Path $target 'components/foo_smart_tempo.dll'
 $statePath=Join-Path $Evidence 'host.json'
@@ -344,7 +353,8 @@ function Console-Text([uint32]$id){
 }
 if($Mode -eq 'Prepare'){
  if(@(Get-Process foobar2000 -ErrorAction SilentlyContinue).Count -ne 0){throw 'Unrelated or stale foobar process'}
- if(-not (Test-Path -LiteralPath $exe)){
+ if(Test-Path -LiteralPath $target){throw 'Existing disposable session host refused'}
+ if(-not (Test-Path -LiteralPath $target)){
   $filename=if($arch -eq 'Win32'){'foobar2000_v2.26.1.exe'}else{'foobar2000-x64_v2.26.1.exe'}
   $hash=if($arch -eq 'Win32'){'849BC4424326DA81049746E9A2255A3A707E56B76CC69ED11714ED23C69ECE52'}else{'72FE15A88B085EE4E49D68114E2BB9655000C2E0FDF40DCC128BBEF8BCAF3600'}
   $installer=Get-FoobarPinnedInstaller -Architecture $arch -Version '2.26.1' -Url ('https://www.foobar2000.org/files/'+$filename) -Sha256 $hash -CacheRoot $rootFull -MirrorUrl ('https://github.com/lxsdd/dev-infrastructure-public/releases/download/foobar-ci-upstream-v2.26.1/'+$filename)

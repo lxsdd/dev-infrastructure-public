@@ -98,11 +98,126 @@ def intake():
          "operator_hashes":{n:filehash(roots[0]/n) for n in ("release_session.py","bulk_session.py","release_compare.py")}})
     dump(OUT/"state.json",{"schema":1,"status":"INTAKE_PASS","pilot":{},"sealed":{"x86":0,"x64":0},
                            "verified_original_observations":0,"source_commit":os.environ["GITHUB_SHA"],"run_id":RUN})
+    request=load(HERE.parents[1]/"qa"/"smart-tempo-210-reference-request.json")
+    if "resume_run_id" in request:
+        admit_resume(target,request)
     print("R6_NATIVE_INPUT_ADMISSION=PASS",flush=True)
 HOLD_COMPATIBILITY="R6_210_EXTENDED_EXPLICIT_HOLD_20261213"
 ORIGINAL_CAPTURE_SHA256="f6dcf795da4ad9613cabd0c32ea353ea11af88b00db6341a57bbef27a8824837"
 # Only the observed explicit hold grammar; no generic unknown-output fallback.
 HOLD_PATTERN=r'no writable BPM \(existing BPM tag left unchanged\), confidence=0\.0, uncertain=1, policy_reason=mir_review_hold, decision_class=mir-review-hold, decision_note="Hodgkinson/MIR review hold: [A-Za-z0-9_]+"'
+RESUME_RUN=49112370945
+RESUME_HEAD="07fbc786afff8d41f0079affcbd115f4134bb418"
+RESUME_RELEASE=480449920
+RESUME_ASSET=874759532
+RESUME_SHA256="02849c0b462103aef9328276e0c42c4b18534ed0baa76ce25e41ecbdf38ee3f2"
+RESUME_SIZE=482273
+RESUME_SHARDS=7
+def admit_resume(api,request):
+    # Reuse the exact existing confidential result, not a new transport.
+    need(request.get("resume_run_id")==RESUME_RUN,"resume run pin")
+    need(request.get("hold_compatibility")==HOLD_COMPATIBILITY,"resume compatibility contract")
+    prefix="repos/"+t.DEST
+    t.owner_only(api,t.DEST,False)
+    run=api.json(prefix+"/actions/runs/"+str(RESUME_RUN))
+    need(run["head_sha"]==RESUME_HEAD and run["status"]=="completed" and run["conclusion"]=="failure" and
+         run["head_branch"]=="qa/smart-tempo-210-r6-reference","resume source run")
+    path=t.release_path(t.DEST,RESUME_RELEASE)
+    release=api.json(path)
+    need(release["draft"] is True and not release.get("published_at") and
+         release["tag_name"]=="smart-tempo-r6-native-"+str(RESUME_RUN) and len(release["assets"])==1,"resume private draft")
+    a=release["assets"][0]
+    need(a["id"]==RESUME_ASSET and a["name"]=="reference-native-results.zip" and
+         a["size"]==RESUME_SIZE and a["digest"]=="sha256:"+RESUME_SHA256,"resume asset identity")
+    heading,body=release["body"].split("\n",1)
+    summary=json.loads(body,object_pairs_hook=t.unique_object)
+    need(heading=="PRIVATE OWNER ONLY — never publish." and summary["source_commit"]==RESUME_HEAD and
+         summary["run_id"]==str(RESUME_RUN) and summary["archive_sha256"]==RESUME_SHA256 and
+         summary["archive_size"]==RESUME_SIZE and summary["verified_original_observations"]==560 and
+         summary["sealed"]=={"x86":280,"x64":280} and summary["status"]=="NATIVE_EXECUTION_INCOMPLETE","resume summary binding")
+    data=api.asset(t.DEST,RESUME_ASSET)
+    need(len(data)==RESUME_SIZE and t.digest(data)==RESUME_SHA256,"resume actual bytes")
+    t.anonymous_asset(t.DEST,RESUME_RELEASE,a)
+    with t.safe_zip(data) as z:
+        prior=json.loads(z.read("state.json").decode("utf-8-sig"),object_pairs_hook=t.unique_object)
+        binding=load(ROOT/"input-binding.json")
+        need(prior["input_identity"]==binding["identity"] and prior["operator_hashes"]==binding["operator_hashes"],"resume original input/operator identity")
+        for key in ("run_id","source_commit","status","sealed","verified_original_observations","pilot","hold_compatibility"):
+            need(prior[key]==summary[key],"resume prior state mismatch")
+    t.owner_only(api,t.DEST,False)
+    (ROOT/"resume-receipt.zip").write_bytes(data)
+    print("R6_PREVIOUS_CONFIDENTIAL_RECEIPT_ADMITTED=PASS",flush=True)
+
+def restore_sealed_shard(shard,path,fixtures,state,settings,styles):
+    # Restore byte-identical complete prior session seals and revalidate them
+    # using the existing original compare command before any missing shard.
+    need(0<=shard<RESUME_SHARDS,"resume shard bounds")
+    data=(ROOT/"resume-receipt.zip").read_bytes()
+    need(t.digest(data)==RESUME_SHA256,"resume archive drift")
+    name="shard-%02d"%shard
+    with t.safe_zip(data) as z:
+        prior=json.loads(z.read("state.json").decode("utf-8-sig"),object_pairs_hook=t.unique_object)
+        need(prior["hold_compatibility"]==state["hold_compatibility"],"resume auditor derivative drift")
+        need(prior["pilot"]==state["pilot"],"resume actual pilot identity drift")
+        need(z.read(name+"/input_manifest.json")== (path/"input_manifest.json").read_bytes(),"resume exact manifest drift")
+        for arch in ("x86","x64"):
+            prefix=name+"/"+arch+"/"
+            ev=OUT/name/arch
+            session=path/arch
+            need(not ev.exists() and not session.exists(),"resume target exists")
+            def read(relative):
+                return z.read(prefix+relative)
+            def obj(relative):
+                return json.loads(read(relative).decode("utf-8-sig"),object_pairs_hook=t.unique_object)
+            need(read("settings.json")==settings[arch],"resume settings drift")
+            host=obj("host.json")
+            binding=load(ROOT/"input-binding.json")
+            identity_key="win32_sha256" if arch=="x86" else "x64_sha256"
+            need(host["component_sha256"]==binding["identity"][identity_key] and host["host_version"]==state["pilot"][arch]["host_version"] and host["no_auto_write"] is True,"resume host identity")
+            result=obj("host-result.json")
+            need(result["native_result"] is True and result["no_write"] is True and result["negative"] is False and result["terminal_count"]==40,"resume actual host result")
+            nw=obj("no-write.json")
+            need(nw["files_before"]==nw["files_after"] and len(nw["files_before"])==40 and
+                 nw["metadata_db_before"]==nw["metadata_db_after"] and bool(nw["metadata_db_before"]),"resume no-write evidence")
+            expected={f["file"]:f["wav_sha256"] for f in fixtures}
+            observed={pathlib.PureWindowsPath(row["file"]).name:row["hash"] for row in nw["files_before"]}
+            need(observed==expected,"resume actual input hash inventory")
+            raw=read("console.log")
+            events=TERMINAL.findall(raw.decode("utf-8-sig").replace("\r\n","\n"))
+            labels=labels_for(styles[arch],[path/"inputs"/f["file"] for f in fixtures])
+            need(len(events)==40 and len(set(x[0] for x in events))==40 and set(x[0] for x in events)==set(labels),"resume terminal inventory")
+            need(read("sealed/bulk-console.log")==raw,"resume exact sealed raw console")
+            need(bool(read("sealed/bulk-final.json")),"resume final seal")
+            entries=[i for i in z.infolist() if not i.is_dir() and i.filename.startswith(prefix)]
+            need(bool(entries),"resume evidence inventory")
+            for item in entries:
+                rel=pathlib.PurePosixPath(item.filename[len(prefix):])
+                need(rel.suffix.lower() in (".json",".log",".txt",".csv") and
+                     all(not any(c in part for c in '<>:"|?*') and not re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?",part) for part in rel.parts),"resume file inventory")
+                dst=ev.joinpath(*rel.parts)
+                need(not dst.exists(),"resume duplicate target")
+                dst.parent.mkdir(parents=True,exist_ok=True)
+                payload=z.read(item)
+                dst.write_bytes(payload)
+                if rel.parts[0]=="sealed":
+                    seal=session.joinpath(*rel.parts[1:])
+                    seal.parent.mkdir(parents=True,exist_ok=True)
+                    seal.write_bytes(payload)
+            need((session/"bulk-final.json").read_bytes()==read("sealed/bulk-final.json"),"resume seal readback")
+        # Never rewrite absolute paths, hashes or any previous auditor seal.
+        # The unchanged comparator must accept the restored pair as-is.
+        report=OUT/(name+"-report.json")
+        operator("bulk_session.py",["compare","--package",ROOT/"original.fb2k-component","--manifest",path/"input_manifest.json",
+                 "--session-x86",path/"x86","--session-x64",path/"x64","--output",report],OUT/("resume-compare-%02d.log"%shard))
+        need(report.is_file(),"resume original comparison missing")
+        shutil.copyfile(path/"input_manifest.json",OUT/name/"input_manifest.json")
+        for arch in ("x86","x64"):
+            state["sealed"][arch]+=40
+        state["verified_original_observations"]=sum(state["sealed"].values())
+        state["resume"]["revalidated_shards"].append(shard)
+        dump(OUT/"state.json",state)
+        print("R6_NATIVE_SEALED_COUNT="+str(state["verified_original_observations"]),flush=True)
+
 def tree_inventory(root):
     return {p.relative_to(root).as_posix():filehash(p) for p in sorted(root.rglob("*")) if p.is_file()}
 def inventory_digest(items):
@@ -364,6 +479,10 @@ def execute():
     try:
         need(request.get("hold_compatibility")==HOLD_COMPATIBILITY,"explicit authorized hold compatibility marker required")
         activate_hold_compatibility(state)
+        if "resume_run_id" in request:
+            need((ROOT/"resume-receipt.zip").is_file() and request["resume_run_id"]==RESUME_RUN,"resume receipt missing")
+            state["resume"]={"run_id":RESUME_RUN,"source_commit":RESUME_HEAD,"release_id":RESUME_RELEASE,"asset_id":RESUME_ASSET,"archive_sha256":RESUME_SHA256,"revalidated_shards":[],"prior_observations":560,"raw_log_rewrite":False}
+            dump(OUT/"state.json",state)
         operator("release_compare.py",["verify","--package",ROOT/"original.fb2k-component"],OUT/"verify.log")
         first,fixtures=generate(0)
         files=[first/"inputs"/f["file"] for f in fixtures[:2]]
@@ -402,6 +521,9 @@ def execute():
             need(not (ids & {f["case_id"] for f in fixtures}),"duplicate original case")
             ids.update(f["case_id"] for f in fixtures)
             files=[path/"inputs"/f["file"] for f in fixtures]
+            if "resume" in state and shard<RESUME_SHARDS:
+                restore_sealed_shard(shard,path,fixtures,state,settings,styles)
+                continue
             template=load(path/"labels-template.json")
             for arch in ("x86","x64"):
                 ev=OUT/("shard-%02d"%shard)/arch
@@ -503,6 +625,8 @@ def deliver():
     if state.get("failure_diagnosis"): summary["failure_diagnosis"]=state["failure_diagnosis"]
     if state.get("hold_compatibility"):
         summary["hold_compatibility"]=state["hold_compatibility"]
+    if state.get("resume"):
+        summary["resume"]=state["resume"]
     if state.get("audit_contract"):
         summary["scope"]="private read-only original R6 parser contract inspection; not native reference"
         summary["audit_contract"]=state["audit_contract"]

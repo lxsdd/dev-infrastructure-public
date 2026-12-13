@@ -347,9 +347,28 @@ function Console-Text([uint32]$id){
   $text=[Windows.Forms.Clipboard]::GetText()
   if($text -and $text -cne 'R6_NATIVE_CLIPBOARD_SENTINEL'){return $text}
  }
- $texts=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -match '^(Edit|RichEdit|RICHEDIT|ATL:Edit)' }|ForEach-Object{[R6NativeWindow]::Text($_)}|Where-Object{$_})
- if($texts.Count -ne 1){throw 'Full native console export unavailable'}
- return [string]$texts[0]
+ # A native Console can exist while its Edit child is temporarily not visible.
+ # Restore only this owned, enabled console and retry its actual text export.
+ # Never clear the log, synthesize output or accept an ambiguous text control.
+ for($attempt=0;$attempt -lt 9;$attempt++){
+  $w=Find-Console $id 1
+  if($w -eq [IntPtr]::Zero){throw 'Original console disappeared during export'}
+  $edits=@([R6NativeWindow]::Children($w)|Where-Object{[R6NativeWindow]::Class($_) -match '^(Edit|RichEdit|RICHEDIT|ATL:Edit)'})
+  if($edits.Count -gt 1){throw 'Ambiguous native console text controls'}
+  if($edits.Count -eq 1){
+   $text=[R6NativeWindow]::Text($edits[0])
+   if($text){
+    if($attempt -gt 0){Save-Json @{attempts=$attempt+1;recovered=$true;mode='owned-console-edit'} (Join-Path $Evidence 'console-recovery.json')}
+    return [string]$text
+   }
+  }
+  if($attempt -eq 0 -and [R6NativeWindow]::IsWindowEnabled($w)){
+   $null=[R6NativeWindow]::FocusOwned($w,$id)
+  }
+  Start-Sleep -Seconds 1
+ }
+ Save-Json @{attempts=9;recovered=$false;windows=@(Describe $id)} (Join-Path $Evidence 'console-recovery.json')
+ throw 'Full native console export unavailable after bounded owned-console recovery'
 }
 # The original x64 host has emitted a full Worker Stats record and all
 # Final Output lines without leaving a results dialog visible. Establish

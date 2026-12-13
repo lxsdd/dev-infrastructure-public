@@ -413,58 +413,14 @@ try{
   $proc.Refresh()
   if($proc.HasExited){throw 'Original host exited during analysis'}
   # Original 2.1.0 uses a dynamic count/duration suffix on the terminal dialog.
-  $resultTitlePattern='^Smart Tempo Analysis Results(?: - Scanned ([1-9][0-9]*) tracks? in [0-9]{2}:[0-5][0-9]:[0-5][0-9])?
+  $resultTitlePattern='^Smart Tempo Analysis Results(?: - Scanned ([1-9][0-9]*) tracks? in [0-9]{2}:[0-5][0-9]:[0-5][0-9])?$'
+  $results=@(Windows $proc.Id $resultTitlePattern)
   if($results.Count -gt 1){throw 'Ambiguous result dialog'}
   if($results.Count -eq 1){
    $resultTitle=[R6NativeWindow]::Title($results[0])
    $titleMatch=[regex]::Match($resultTitle,$resultTitlePattern)
    if(-not $titleMatch.Success){throw 'Original result dialog title changed'}
    if($titleMatch.Groups[1].Success -and $titleMatch.Groups[1].Value -cne ([string]$files.Count)){throw 'Original result dialog input count mismatch'}
-   $cancel=@(Button $results[0] '^Cancel$')
-   $update=@(Button $results[0] '^&?Update files$')
-   if($cancel.Count -ne 1 -or $update.Count -ne 1){throw 'Original result no-write controls not identified'}
-   if(-not [R6NativeWindow]::Click($cancel[0])){throw 'Cancel-only result action failed'}
-   $completed=$true
-   break
-  }
-  if($Negative){
-   foreach($w in [R6NativeWindow]::Windows($proc.Id)){
-    $title=[R6NativeWindow]::Title($w)
-    if($title -match '(?i)error|failed|unsupported|invalid'){
-     $errorObserved=$true
-     if(-not [R6NativeWindow]::Close($w)){throw 'Negative error dialog close failed'}
-     break
-    }
-   }
-   if($errorObserved){break}
-  }
-  Start-Sleep -Milliseconds 500
- }while([DateTime]::UtcNow -lt $deadline)
- $console=Console-Text $proc.Id
- [IO.File]::WriteAllText((Join-Path $Evidence 'console.log'),$console,[Text.UTF8Encoding]::new($false))
- $count=[regex]::Matches($console,'(?m)^foo_smart_tempo: \[[^\]\r\n]+\] Final Output: ').Count
- if($Negative){
-  $errorObserved=$errorObserved -or ($console -match '(?im)invalid|unsupported|corrupt|failed|could not|unable|error')
-  if($count -ne 0 -or -not $errorObserved){throw 'Actual negative analysis-error control not proven'}
- }else{
-  if(-not $completed -or $count -ne $files.Count){throw 'Actual original terminality or results dialog not proven'}
- }
- $after=@($files|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
- $dbAfter=@(Snapshot-Database)
- Save-Json ([ordered]@{files_before=$before;files_after=$after;metadata_db_before=$dbBefore;metadata_db_after=$dbAfter}) (Join-Path $Evidence 'no-write.json')
- if(($before|ConvertTo-Json -Depth 8 -Compress) -cne ($after|ConvertTo-Json -Depth 8 -Compress)){throw 'Synthetic media changed'}
- if(($dbBefore|ConvertTo-Json -Depth 8 -Compress) -cne ($dbAfter|ConvertTo-Json -Depth 8 -Compress)){throw 'Metadata database changed during actual analysis'}
- Save-Json ([ordered]@{native_result=$true;no_write=$true;terminal_count=$count;negative=[bool]$Negative;error_observed=$errorObserved}) (Join-Path $Evidence 'host-result.json')
-}catch{
- try{Save-Json @(Describe $proc.Id) (Join-Path $Evidence 'native-windows.json')}catch{}
- throw
-}finally{
- try{if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force -ErrorAction Stop}}catch{}
-}
-
-  $results=@(Windows $proc.Id $resultTitlePattern)
-  if($results.Count -gt 1){throw 'Ambiguous result dialog'}
-  if($results.Count -eq 1){
    $cancel=@(Button $results[0] '^Cancel$')
    $update=@(Button $results[0] '^&?Update files$')
    if($cancel.Count -ne 1 -or $update.Count -ne 1){throw 'Original result no-write controls not identified'}

@@ -140,17 +140,38 @@ def admit_resume(api,request):
     heading,body=release["body"].split("\n",1)
     need(heading.removesuffix("\r")=="PRIVATE OWNER ONLY — never publish.","resume heading binding")
     print("R6_RESUME_SUMMARY_FIELD=HEADING",flush=True)
-    summary=json.loads(body,object_pairs_hook=t.unique_object)
+    # Decode once with the strict, duplicate-rejecting parser. Report only
+    # a fixed error category; no exception text, data, or response fragment.
+    try:
+        summary=json.loads(body,object_pairs_hook=t.unique_object)
+    except json.JSONDecodeError as exc:
+        categories={"Invalid control character at":"CONTROL_CHARACTER",
+                    "Expecting value":"VALUE","Expecting property name enclosed in double quotes":"PROPERTY",
+                    "Expecting ',' delimiter":"DELIMITER","Extra data":"EXTRA_DATA",
+                    "Unterminated string starting at":"UNTERMINATED_STRING"}
+        category=categories.get(exc.msg,"OTHER_JSON_SYNTAX")
+        print("R6_RESUME_SUMMARY_DECODE="+category,flush=True)
+        raise
+    except t.Refusal:
+        print("R6_RESUME_SUMMARY_DECODE=DUPLICATE_OR_REFUSED",flush=True)
+        raise
+    except (TypeError,AttributeError,UnicodeError):
+        print("R6_RESUME_SUMMARY_DECODE=TYPE_OR_ENCODING",flush=True)
+        raise
+    need(type(summary) is dict,"resume summary object")
+    print("R6_RESUME_SUMMARY_DECODE=PASS",flush=True)
     expected_summary={"source_commit":RESUME_HEAD,"run_id":str(RESUME_RUN),
                       "archive_sha256":RESUME_SHA256,"archive_size":RESUME_SIZE,
                       "verified_original_observations":560,"sealed":{"x86":280,"x64":280},
                       "status":"NATIVE_EXECUTION_INCOMPLETE"}
     # Report only fixed field names and equality, never private actual values.
-    checks={key:type(summary.get(key)) is type(expected) and summary.get(key)==expected
-            for key,expected in expected_summary.items()}
-    for key,ok in checks.items():
+    checks=[]
+    for key,expected in expected_summary.items():
+        actual=summary.get(key)
+        ok=type(actual) is type(expected) and actual==expected
+        checks.append(ok)
         print("R6_RESUME_SUMMARY_FIELD="+key+":"+("PASS" if ok else "FAIL"),flush=True)
-    need(all(checks.values()),"resume summary binding")
+    need(all(checks),"resume summary binding")
     print("R6_RESUME_STAGE=ARCHIVE_READBACK",flush=True)
     data=api.asset(t.DEST,RESUME_ASSET)
     need(len(data)==RESUME_SIZE and t.digest(data)==RESUME_SHA256,"resume actual bytes")
@@ -768,5 +789,12 @@ if __name__=="__main__":
     except Exception as e:
         # No raw response, log, path, archive content, or secret in public logs.
         print("R6_NATIVE_STAGE_FAILED="+(sys.argv[1] if len(sys.argv)==2 and sys.argv[1] in ("diagnose","intake","execute","return","cleanup") else "unknown"),file=sys.stderr)
-        if isinstance(e,t.Refusal): print(t.safe_failure(e),file=sys.stderr)
+        if isinstance(e,t.Refusal):
+            print(t.safe_failure(e),file=sys.stderr)
+        else:
+            categories=((json.JSONDecodeError,"JSON_SYNTAX"),(UnicodeError,"ENCODING"),
+                        (KeyError,"MISSING_FIELD"),(TypeError,"TYPE"),(AttributeError,"ATTRIBUTE"),
+                        (ValueError,"VALUE"),(RuntimeError,"VALIDATION"),(OSError,"IO"),
+                        (subprocess.TimeoutExpired,"TIMEOUT"),(zipfile.BadZipFile,"ZIP"))
+            print("R6_NATIVE_ERROR_CATEGORY="+next((label for cls,label in categories if isinstance(e,cls)),"OTHER"),file=sys.stderr)
         sys.exit(1)

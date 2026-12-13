@@ -188,9 +188,69 @@ def terminal_evidence(raw, source):
             "terminal_rows":rows[:40],"worker_records":stats[:2],
             "complete_projection":len(rows)<=40 and len(stats)<=2}
 
+def inspect_original_audit_contract(state, prior_run):
+    # Read the exact admitted archived parser; never patch or execute it here.
+    import ast
+    need(type(prior_run) is int and prior_run>0,"audit source inspection identity")
+    binding=load(ROOT/"input-binding.json")
+    root=pathlib.Path(binding["operator_dir"])
+    for name,digest in binding["operator_hashes"].items():
+        need(filehash(root/name)==digest,"original operator drift")
+    needle="unknown terminal form; not a hold"
+    witnesses=[]
+    for path in sorted((ROOT/"operator").rglob("*.py")):
+        if path.stat().st_size>1_000_000:
+            continue
+        raw=path.read_bytes()
+        if needle.encode("ascii") not in raw:
+            continue
+        source=raw.decode("utf-8-sig")
+        tree=ast.parse(source)
+        lines=source.splitlines()
+        for index,line in enumerate(lines,1):
+            if needle not in line:
+                continue
+            enclosing=[n for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))
+                       and n.lineno<=index<=n.end_lineno]
+            fn=min(enclosing,key=lambda n:n.end_lineno-n.lineno) if enclosing else None
+            if fn:
+                used={n.id for n in ast.walk(fn) if isinstance(n,ast.Name)}
+                defs=[]
+                for node in tree.body:
+                    if isinstance(node,(ast.Assign,ast.AnnAssign)):
+                        targets=node.targets if isinstance(node,ast.Assign) else [node.target]
+                        if any(isinstance(v,ast.Name) and v.id in used for v in targets):
+                            segment=ast.get_source_segment(source,node) or ""
+                            if len(segment)<=1500:
+                                defs.append(segment)
+                excerpt=ast.get_source_segment(source,fn) or ""
+            else:
+                defs=[]
+                excerpt="\n".join(lines[max(0,index-12):index+11])
+            witnesses.append({"path":path.relative_to(ROOT/"operator").as_posix(),
+                "sha256":t.digest(raw),"error_line":index,
+                "function":fn.name if fn else None,"excerpt":excerpt[:7000],
+                "excerpt_complete":len(excerpt)<=7000,"referenced_definitions":defs[:8]})
+    need(0<len(witnesses)<=4,"original audit refusal source not uniquely bounded")
+    report={"scope":"read-only archived R6 refusal source, not a reference",
+            "prior_native_run_id":prior_run,"operator_hashes":binding["operator_hashes"],
+            "witnesses":witnesses}
+    need(len(json.dumps(report,ensure_ascii=False))<=16000,"audit contract inspection too large")
+    dump(OUT/"audit-contract.json",report)
+    for name,digest in binding["operator_hashes"].items():
+        need(filehash(root/name)==digest,"original operator drift after inspection")
+    state.update(status="AUDIT_CONTRACT_READ_ONLY",audit_contract=report)
+    dump(OUT/"state.json",state)
+    print("R6_ORIGINAL_AUDIT_CONTRACT_INSPECTED=PASS",flush=True)
+
 def execute():
     need(not any(os.environ.get(k) for k in ("ST_R6_VAULT_TOKEN","ST_R6_SPEC","ST_R6_RETURN_TOKEN","GH_TOKEN","GITHUB_TOKEN")),"secret present during native execution")
     state=load(OUT/"state.json")
+    request=load(HERE.parents[1]/"qa"/"smart-tempo-210-reference-request.json")
+    if "audit_contract_run_id" in request:
+        need("diagnostic_run_id" not in request,"conflicting audit marker")
+        inspect_original_audit_contract(state,request["audit_contract_run_id"])
+        return
     state["status"]="NATIVE_PILOT_STARTED"
     dump(OUT/"state.json",state)
     try:
@@ -330,6 +390,9 @@ def deliver():
              "archive_sha256":t.digest(data),"archive_size":len(data),"report_sha256":state.get("report_sha256"),
              "scope":"original R6 native results only; incomplete is not a reference"}
     if state.get("failure_diagnosis"): summary["failure_diagnosis"]=state["failure_diagnosis"]
+    if state.get("audit_contract"):
+        summary["scope"]="private read-only original R6 parser contract inspection; not native reference"
+        summary["audit_contract"]=state["audit_contract"]
     body="PRIVATE OWNER ONLY — never publish.\n"+json.dumps(summary,sort_keys=True,indent=2)
     rid=None
     try:

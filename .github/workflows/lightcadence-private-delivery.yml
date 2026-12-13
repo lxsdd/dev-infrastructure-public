@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: lxsdd/lightcadence
-          ref: ec836fed05e8cba340a144b052813a3bfd6b6c68
+          ref: a025d91c32a351d304cdc031d57552c96c3bc408
           path: product
           persist-credentials: false
       - name: Admit exact source, tree and original packager

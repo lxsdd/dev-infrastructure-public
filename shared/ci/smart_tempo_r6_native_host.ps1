@@ -408,9 +408,22 @@ try{
  $files=@(Get-Content -LiteralPath (Join-Path $Evidence 'input-paths.json') -Raw|ConvertFrom-Json)
  if($files.Count -lt 1 -or $files.Count -gt 40){throw 'Unexpected synthetic input count'}
  foreach($f in $files){if(-not [IO.Path]::GetFullPath($f).StartsWith($rootFull+'\',[StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $f -PathType Leaf)){throw 'Non-isolated input refused'}}
- $before=@($files|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
+ # A fresh negative host needs real metadata before the malformed-only command.
+ # Load one independently verified valid fixture, never the malformed input.
+ $prime=$null
+ if($Negative){
+  $seed=Get-Content -LiteralPath (Join-Path $Evidence 'database-prime.json') -Raw|ConvertFrom-Json
+  $prime=[IO.Path]::GetFullPath([string]$seed.path)
+  $inputRoot=Join-Path $rootFull 'measurements\shard-00\inputs'
+  if([IO.Path]::GetDirectoryName($prime) -ine $inputRoot -or [IO.Path]::GetFileName($prime) -cnotmatch '^fixture_[0-9]{3}\.wav$' -or $seed.sha256 -cnotmatch '^[a-f0-9]{64}$' -or -not (Test-Path -LiteralPath $prime -PathType Leaf) -or (SHA $prime) -cne $seed.sha256 -or $files -icontains $prime){throw 'Invalid negative database prime'}
+ }
+ $protectedFiles=@($files)
+ if($Negative){$protectedFiles+=@($prime)}
+ $before=@($protectedFiles|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
  $fileArgs=($files|ForEach-Object{Quote-Arg $_}) -join ' '
- if(-not $Negative){Forward ('/add /immediate '+$fileArgs);Start-Sleep -Seconds 3}
+ $addArgs=if($Negative){Quote-Arg $prime}else{$fileArgs}
+ Forward ('/add /immediate '+$addArgs)
+ Start-Sleep -Seconds 3
  $dbBefore=@(Snapshot-Database)
  $prior=Console-Text $proc.Id
  if($prior -match 'foo_smart_tempo: \[[^\r\n]+\] Final Output:'){throw 'Non-fresh native console'}
@@ -460,7 +473,7 @@ try{
  }else{
   if(-not $completed -or $count -ne $files.Count){throw 'Actual original terminality or results dialog not proven'}
  }
- $after=@($files|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
+ $after=@($protectedFiles|ForEach-Object{[ordered]@{file=$_;hash=(SHA $_);mtime=(Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks}})
  $dbAfter=@(Snapshot-Database)
  Save-Json ([ordered]@{files_before=$before;files_after=$after;metadata_db_before=$dbBefore;metadata_db_after=$dbAfter}) (Join-Path $Evidence 'no-write.json')
  if(($before|ConvertTo-Json -Depth 8 -Compress) -cne ($after|ConvertTo-Json -Depth 8 -Compress)){throw 'Synthetic media changed'}

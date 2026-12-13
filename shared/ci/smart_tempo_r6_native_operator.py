@@ -194,6 +194,11 @@ def execute():
             need((neg/"settings.json").read_bytes()==settings[arch],"pilot settings drift")
             invalid=ROOT/("invalid-"+arch+".wav")
             invalid.write_bytes(b"R6 deliberately malformed synthetic audio\n")
+            # Prime the real fresh metadata DB with a manifest-verified valid WAV.
+            # The negative context command still receives only the malformed WAV.
+            prime=files[0]
+            need(filehash(prime)==fixtures[0]["wav_sha256"],"negative database prime identity")
+            dump(neg/"database-prime.json",{"path":str(prime),"sha256":fixtures[0]["wav_sha256"]})
             events=measure(arch,neg,[invalid],negative=True)
             need(not events,"analysis error incorrectly counted as a terminal observation")
             state["pilot"][arch]={"positive":"PASS","negative":"PASS","no_write":"PASS",

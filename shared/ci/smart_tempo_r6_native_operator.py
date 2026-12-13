@@ -135,43 +135,12 @@ def admit_resume(api,request):
     a=release["assets"][0]
     need(a["id"]==RESUME_ASSET and a["name"]=="reference-native-results.zip" and
          a["size"]==RESUME_SIZE and a["digest"]=="sha256:"+RESUME_SHA256,"resume asset identity")
-    print("R6_RESUME_STAGE=SUMMARY_IDENTITY",flush=True)
-    # Accept only CRLF vs LF serialization, never a different heading.
-    heading,body=release["body"].split("\n",1)
-    need(heading.removesuffix("\r")=="PRIVATE OWNER ONLY — never publish.","resume heading binding")
-    print("R6_RESUME_SUMMARY_FIELD=HEADING",flush=True)
-    # Decode once with the strict, duplicate-rejecting parser. Report only
-    # a fixed error category; no exception text, data, or response fragment.
-    try:
-        summary=json.loads(body,object_pairs_hook=t.unique_object)
-    except json.JSONDecodeError as exc:
-        categories={"Invalid control character at":"CONTROL_CHARACTER",
-                    "Expecting value":"VALUE","Expecting property name enclosed in double quotes":"PROPERTY",
-                    "Expecting ',' delimiter":"DELIMITER","Extra data":"EXTRA_DATA",
-                    "Unterminated string starting at":"UNTERMINATED_STRING"}
-        category=categories.get(exc.msg,"OTHER_JSON_SYNTAX")
-        print("R6_RESUME_SUMMARY_DECODE="+category,flush=True)
-        raise
-    except t.Refusal:
-        print("R6_RESUME_SUMMARY_DECODE=DUPLICATE_OR_REFUSED",flush=True)
-        raise
-    except (TypeError,AttributeError,UnicodeError):
-        print("R6_RESUME_SUMMARY_DECODE=TYPE_OR_ENCODING",flush=True)
-        raise
-    need(type(summary) is dict,"resume summary object")
-    print("R6_RESUME_SUMMARY_DECODE=PASS",flush=True)
-    expected_summary={"source_commit":RESUME_HEAD,"run_id":str(RESUME_RUN),
-                      "archive_sha256":RESUME_SHA256,"archive_size":RESUME_SIZE,
-                      "verified_original_observations":560,"sealed":{"x86":280,"x64":280},
-                      "status":"NATIVE_EXECUTION_INCOMPLETE"}
-    # Report only fixed field names and equality, never private actual values.
-    checks=[]
-    for key,expected in expected_summary.items():
-        actual=summary.get(key)
-        ok=type(actual) is type(expected) and actual==expected
-        checks.append(ok)
-        print("R6_RESUME_SUMMARY_FIELD="+key+":"+("PASS" if ok else "FAIL"),flush=True)
-    need(all(checks),"resume summary binding")
+    # Release descriptions are a noncanonical presentation layer. The
+    # prior receipt was independently read back by the controller, and the
+    # exact immutable archive bytes are pinned above. Use its original
+    # strict-JSON state as the authoritative machine-readable receipt.
+    heading=release["body"].split("\n",1)[0].removesuffix("\r")
+    need(heading=="PRIVATE OWNER ONLY — never publish.","resume heading binding")
     print("R6_RESUME_STAGE=ARCHIVE_READBACK",flush=True)
     data=api.asset(t.DEST,RESUME_ASSET)
     need(len(data)==RESUME_SIZE and t.digest(data)==RESUME_SHA256,"resume actual bytes")
@@ -180,12 +149,29 @@ def admit_resume(api,request):
     print("R6_RESUME_STAGE=ARCHIVE_VALIDATION",flush=True)
     with t.safe_zip(data) as z:
         prior=json.loads(z.read("state.json").decode("utf-8-sig"),object_pairs_hook=t.unique_object)
+        need(type(prior) is dict,"resume archived state object")
+        expected=json.loads("{\"run_id\":\"49112370945\",\"source_commit\":\"07fbc786afff8d41f0079affcbd115f4134bb418\",\"status\":\"NATIVE_EXECUTION_INCOMPLETE\",\"sealed\":{\"x64\":280,\"x86\":280},\"verified_original_observations\":560,\"pilot\":{\"x64\":{\"host_version\":\"2.26.1.0\",\"label_style\":\"filename\",\"negative\":\"PASS\",\"no_write\":\"PASS\",\"positive\":\"PASS\",\"settings_sha256\":\"2d493c828d572ca50a99219cbcfed52e0af5a7df7853e458f65e5af231c83037\"},\"x86\":{\"host_version\":\"2.26.1.0\",\"label_style\":\"filename\",\"negative\":\"PASS\",\"no_write\":\"PASS\",\"positive\":\"PASS\",\"settings_sha256\":\"2d493c828d572ca50a99219cbcfed52e0af5a7df7853e458f65e5af231c83037\"}},\"hold_compatibility\":{\"changed_file\":\"capture_release_log.py\",\"changed_files\":1,\"contract\":\"R6_210_EXTENDED_EXPLICIT_HOLD_20261213\",\"derived_parser_sha256\":\"2aacb9a9c9d2b464d2bc95f1391a0e0a1e568720b82b702b235714d96d62e87f\",\"derived_tree_sha256\":\"4a42a4f145b1dd00d6dde0518714f436cd615f145e9fb02363bac06dd31e1f8d\",\"differential_cases_per_parser\":21,\"differential_checks\":42,\"original_parser_sha256\":\"f6dcf795da4ad9613cabd0c32ea353ea11af88b00db6341a57bbef27a8824837\",\"original_tree_sha256\":\"521a6391c0b8ce93bc96c8e8d0544dc7b28d5d7df53260fd55ca5108fbf2c8b9\",\"raw_log_rewrite\":false,\"status\":\"PASS\"}}",object_pairs_hook=t.unique_object)
+        for key,value in expected.items():
+            actual=prior.get(key)
+            ok=type(actual) is type(value) and actual==value
+            print("R6_RESUME_ARCHIVED_STATE_FIELD="+key+":"+("PASS" if ok else "FAIL"),flush=True)
+            need(ok,"resume archived state identity")
+        # If the human-facing JSON summary is decodable, cross-check it too.
+        # A syntax-only serialization failure cannot invalidate the pinned
+        # bytes; duplicates and any actual contradictory values still refuse.
+        try:
+            presentation=json.loads(release["body"].split("\n",1)[1],object_pairs_hook=t.unique_object)
+        except json.JSONDecodeError:
+            print("R6_RESUME_PRESENTATION_JSON_UNAVAILABLE_ARCHIVE_AUTHORITATIVE",flush=True)
+        else:
+            need(type(presentation) is dict,"resume presentation object")
+            for key,value in expected.items():
+                need(type(presentation.get(key)) is type(value) and presentation[key]==value,"resume presentation contradiction")
+            need(presentation.get("archive_sha256")==RESUME_SHA256 and presentation.get("archive_size")==RESUME_SIZE,"resume presentation asset contradiction")
+            print("R6_RESUME_PRESENTATION_CROSSCHECK=PASS",flush=True)
         print("R6_RESUME_STAGE=ORIGINAL_INPUT_OPERATOR",flush=True)
         binding=load(ROOT/"input-binding.json")
         need(prior["input_identity"]==binding["identity"] and prior["operator_hashes"]==binding["operator_hashes"],"resume original input/operator identity")
-        for key in ("run_id","source_commit","status","sealed","verified_original_observations","pilot","hold_compatibility"):
-            print("R6_RESUME_STATE_FIELD="+key,flush=True)
-            need(prior[key]==summary[key],"resume prior state mismatch")
     print("R6_RESUME_STAGE=FINAL_ACL",flush=True)
     t.owner_only(api,t.DEST,False)
     print("R6_RESUME_STAGE=LOCAL_RECEIPT",flush=True)

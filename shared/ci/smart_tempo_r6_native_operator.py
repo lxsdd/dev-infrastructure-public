@@ -99,9 +99,117 @@ def intake():
     dump(OUT/"state.json",{"schema":1,"status":"INTAKE_PASS","pilot":{},"sealed":{"x86":0,"x64":0},
                            "verified_original_observations":0,"source_commit":os.environ["GITHUB_SHA"],"run_id":RUN})
     print("R6_NATIVE_INPUT_ADMISSION=PASS",flush=True)
+HOLD_COMPATIBILITY="R6_210_EXTENDED_EXPLICIT_HOLD_20261213"
+ORIGINAL_CAPTURE_SHA256="f6dcf795da4ad9613cabd0c32ea353ea11af88b00db6341a57bbef27a8824837"
+# Only the observed explicit hold grammar; no generic unknown-output fallback.
+HOLD_PATTERN=r'no writable BPM \(existing BPM tag left unchanged\), confidence=0\.0, uncertain=1, policy_reason=mir_review_hold, decision_class=mir-review-hold, decision_note="Hodgkinson/MIR review hold: [A-Za-z0-9_]+"'
+def tree_inventory(root):
+    return {p.relative_to(root).as_posix():filehash(p) for p in sorted(root.rglob("*")) if p.is_file()}
+def inventory_digest(items):
+    return t.digest(json.dumps(items,sort_keys=True,separators=(",",":")).encode("utf-8"))
+def verify_hold_copy(binding, full=False):
+    proof=binding["hold_compatibility"]
+    original=pathlib.Path(binding["operator_dir"])
+    derived=pathlib.Path(binding["compatibility_operator_dir"])
+    need(filehash(original/"capture_release_log.py")==proof["original_parser_sha256"],"original parser drift")
+    need(filehash(derived/"capture_release_log.py")==proof["derived_parser_sha256"],"derived parser drift")
+    for n,h in binding["operator_hashes"].items():
+        need(filehash(original/n)==h and filehash(derived/n)==h,"operator drift")
+    if full:
+        need(inventory_digest(tree_inventory(ROOT/"operator"))==proof["original_tree_sha256"],"original operator tree drift")
+        need(inventory_digest(tree_inventory(ROOT/"operator-compatible"))==proof["derived_tree_sha256"],"derived operator tree drift")
+
+def activate_hold_compatibility(state):
+    import ast
+    binding=load(ROOT/"input-binding.json")
+    original_root=ROOT/"operator"
+    original=pathlib.Path(binding["operator_dir"])
+    parser=original/"capture_release_log.py"
+    need(filehash(parser)==ORIGINAL_CAPTURE_SHA256,"original hold parser source pin")
+    raw=parser.read_bytes()
+    needle=b"if value == 'no writable BPM':"
+    need(raw.count(needle)==1,"exact original hold grammar not found")
+    replacement=("if value == 'no writable BPM' or re.fullmatch("+repr(HOLD_PATTERN)+", value) is not None:").encode("ascii")
+    patched=raw.replace(needle,replacement,1)
+    need(patched.count(replacement)==1 and patched.replace(replacement,needle,1)==raw,"nonreversible parser delta")
+    ast.parse(patched.decode("utf-8-sig"))
+    before=tree_inventory(original_root)
+    copy_root=ROOT/"operator-compatible"
+    need(not copy_root.exists(),"existing compatibility copy refused")
+    shutil.copytree(original_root,copy_root)
+    derived=copy_root/original.relative_to(original_root)
+    (derived/"capture_release_log.py").write_bytes(patched)
+    after=tree_inventory(copy_root)
+    parser_key=parser.relative_to(original_root).as_posix()
+    need(set(before)==set(after) and [k for k in before if before[k]!=after[k]]==[parser_key],"unapproved operator delta")
+    need(tree_inventory(original_root)==before,"original operator modified")
+
+    # Execute the actual original and actual derived parser against identical
+    # synthetic fixtures. Only the extended hold result is allowed to differ.
+    extended='no writable BPM (existing BPM tag left unchanged), confidence=0.0, uncertain=1, policy_reason=mir_review_hold, decision_class=mir-review-hold, decision_note="Hodgkinson/MIR review hold: protected_review_hold_reason"'
+    prefix="foo_smart_tempo: [synthetic.wav] Final Output: "
+    selected={"state":"selected","bpm":120.5}
+    held={"state":"held","bpm":None}
+    refused={"rejected":True}
+    cases=[
+        ("numeric",prefix+"120.5 BPM",selected,selected),
+        ("numeric_comma",prefix+"120,5 BPM",selected,selected),
+        ("numeric_metadata",prefix+"120.5 BPM, confidence=98.0, uncertain=0",selected,selected),
+        ("bare_hold",prefix+"no writable BPM",held,held),
+        ("extended_hold",prefix+extended,refused,held),
+        ("wrong_label",prefix.replace("synthetic.wav","other.wav")+extended,refused,refused),
+        ("duplicate",prefix+extended+"\n"+prefix+extended,refused,refused),
+        ("zero_bpm",prefix+"0 BPM",refused,refused),
+        ("nan",prefix+"NaN BPM",refused,refused),
+        ("negative",prefix+"-1 BPM",refused,refused),
+        ("unknown",prefix+"analysis failed",refused,refused),
+        ("truncated",prefix+extended[:-1],refused,refused),
+        ("suffix",prefix+extended+" extra",refused,refused),
+        ("wrong_uncertain",prefix+extended.replace("uncertain=1","uncertain=0"),refused,refused),
+        ("wrong_confidence",prefix+extended.replace("confidence=0.0","confidence=99.0"),refused,refused),
+        ("wrong_policy",prefix+extended.replace("policy_reason=mir_review_hold","policy_reason=other"),refused,refused),
+        ("wrong_class",prefix+extended.replace("decision_class=mir-review-hold","decision_class=mir-primary"),refused,refused),
+        ("wrong_note",prefix+extended.replace("protected_review_hold_reason",""),refused,refused),
+        ("incomplete_metadata",prefix+"no writable BPM (existing BPM tag left unchanged)",refused,refused),
+        ("foreign_prefix",prefix.replace("foo_smart_tempo","other")+extended,refused,refused),
+        ("no_event","analysis error",refused,refused)]
+    test_source="""import json,sys
+import capture_release_log as parser
+cases=json.loads(sys.argv[1])
+results={}
+for name, text, _, _ in cases:
+    try:
+        results[name]=parser.terminal_log(text.encode('utf-8'), 'synthetic.wav')
+    except (Exception,SystemExit):
+        results[name]={'rejected':True}
+print(json.dumps(results,sort_keys=True))
+"""
+    expected_count=len(cases)
+    for name,root,index in (("original",original,2),("derived",derived,3)):
+        log=OUT/("hold-parser-"+name+".log")
+        command([sys.executable,"-B","-c",test_source,json.dumps(cases)],log,cwd=root,timeout=60)
+        actual=json.loads(log.read_text(encoding="utf-8-sig").splitlines()[-1])
+        need(actual=={row[0]:row[index] for row in cases},"hold parser differential regression failed: "+name)
+    need(tree_inventory(original_root)==before and tree_inventory(copy_root)==after,"parser test modified operator tree")
+    proof={"contract":HOLD_COMPATIBILITY,"original_parser_sha256":ORIGINAL_CAPTURE_SHA256,
+           "derived_parser_sha256":t.digest(patched),"original_tree_sha256":inventory_digest(before),
+           "derived_tree_sha256":inventory_digest(after),"changed_file":parser_key,
+           "changed_files":1,"differential_cases_per_parser":expected_count,"differential_checks":2*expected_count,
+           "status":"PASS","raw_log_rewrite":False}
+    binding["hold_compatibility"]=proof
+    binding["compatibility_operator_dir"]=str(derived)
+    dump(ROOT/"input-binding.json",binding)
+    state["hold_compatibility"]=proof
+    dump(OUT/"hold-compatibility.json",proof)
+    dump(OUT/"state.json",state)
+    verify_hold_copy(binding,full=True)
+    print("R6_HOLD_COMPATIBILITY_DIFFERENTIAL=PASS",flush=True)
+
 def operator(script,args,log,timeout=600):
     b=load(ROOT/"input-binding.json")
-    root=pathlib.Path(b["operator_dir"])
+    if "hold_compatibility" in b:
+        verify_hold_copy(b)
+    root=pathlib.Path(b.get("compatibility_operator_dir",b["operator_dir"]))
     for n,h in b["operator_hashes"].items():
         need(filehash(root/n)==h,"original operator drift")
     command([sys.executable,"-B",root/script,*args],log,cwd=root,timeout=timeout)
@@ -254,6 +362,8 @@ def execute():
     state["status"]="NATIVE_PILOT_STARTED"
     dump(OUT/"state.json",state)
     try:
+        need(request.get("hold_compatibility")==HOLD_COMPATIBILITY,"explicit authorized hold compatibility marker required")
+        activate_hold_compatibility(state)
         operator("release_compare.py",["verify","--package",ROOT/"original.fb2k-component"],OUT/"verify.log")
         first,fixtures=generate(0)
         files=[first/"inputs"/f["file"] for f in fixtures[:2]]
@@ -329,6 +439,7 @@ def execute():
         operator("bulk_session.py",["compare-all","--package",ROOT/"original.fb2k-component","--root",ROOT/"measurements",
                  "--output",OUT/"report-400.json"],OUT/"compare-all.log",timeout=600)
         need((OUT/"report-400.json").is_file(),"original full report missing")
+        verify_hold_copy(load(ROOT/"input-binding.json"),full=True)
         state.update(status="COMPLETE",report_sha256=filehash(OUT/"report-400.json"))
         dump(OUT/"state.json",state)
         print("R6_ACTUAL_NATIVE_ORIGINAL_OBSERVATIONS=800",flush=True)
@@ -390,6 +501,8 @@ def deliver():
              "archive_sha256":t.digest(data),"archive_size":len(data),"report_sha256":state.get("report_sha256"),
              "scope":"original R6 native results only; incomplete is not a reference"}
     if state.get("failure_diagnosis"): summary["failure_diagnosis"]=state["failure_diagnosis"]
+    if state.get("hold_compatibility"):
+        summary["hold_compatibility"]=state["hold_compatibility"]
     if state.get("audit_contract"):
         summary["scope"]="private read-only original R6 parser contract inspection; not native reference"
         summary["audit_contract"]=state["audit_contract"]

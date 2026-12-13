@@ -98,6 +98,7 @@ def intake():
          "operator_hashes":{n:filehash(roots[0]/n) for n in ("release_session.py","bulk_session.py","release_compare.py")}})
     dump(OUT/"state.json",{"schema":1,"status":"INTAKE_PASS","pilot":{},"sealed":{"x86":0,"x64":0},
                            "verified_original_observations":0,"source_commit":os.environ["GITHUB_SHA"],"run_id":RUN})
+    print("R6_CURRENT_ORIGINAL_INPUT_ADMITTED=PASS",flush=True)
     request=load(HERE.parents[1]/"qa"/"smart-tempo-210-reference-request.json")
     if "resume_run_id" in request:
         admit_resume(target,request)
@@ -115,36 +116,49 @@ RESUME_SIZE=482273
 RESUME_SHARDS=7
 def admit_resume(api,request):
     # Reuse the exact existing confidential result, not a new transport.
+    print("R6_RESUME_STAGE=REQUEST",flush=True)
     need(request.get("resume_run_id")==RESUME_RUN,"resume run pin")
     need(request.get("hold_compatibility")==HOLD_COMPATIBILITY,"resume compatibility contract")
     prefix="repos/"+t.DEST
+    print("R6_RESUME_STAGE=DESTINATION_ACL",flush=True)
     t.owner_only(api,t.DEST,False)
+    print("R6_RESUME_STAGE=SOURCE_RUN",flush=True)
     run=api.json(prefix+"/actions/runs/"+str(RESUME_RUN))
     need(run["head_sha"]==RESUME_HEAD and run["status"]=="completed" and run["conclusion"]=="failure" and
          run["head_branch"]=="qa/smart-tempo-210-r6-reference","resume source run")
+    print("R6_RESUME_STAGE=DRAFT_IDENTITY",flush=True)
     path=t.release_path(t.DEST,RESUME_RELEASE)
     release=api.json(path)
     need(release["draft"] is True and not release.get("published_at") and
          release["tag_name"]=="smart-tempo-r6-native-"+str(RESUME_RUN) and len(release["assets"])==1,"resume private draft")
+    print("R6_RESUME_STAGE=ASSET_IDENTITY",flush=True)
     a=release["assets"][0]
     need(a["id"]==RESUME_ASSET and a["name"]=="reference-native-results.zip" and
          a["size"]==RESUME_SIZE and a["digest"]=="sha256:"+RESUME_SHA256,"resume asset identity")
+    print("R6_RESUME_STAGE=SUMMARY_IDENTITY",flush=True)
     heading,body=release["body"].split("\n",1)
     summary=json.loads(body,object_pairs_hook=t.unique_object)
     need(heading=="PRIVATE OWNER ONLY — never publish." and summary["source_commit"]==RESUME_HEAD and
          summary["run_id"]==str(RESUME_RUN) and summary["archive_sha256"]==RESUME_SHA256 and
          summary["archive_size"]==RESUME_SIZE and summary["verified_original_observations"]==560 and
          summary["sealed"]=={"x86":280,"x64":280} and summary["status"]=="NATIVE_EXECUTION_INCOMPLETE","resume summary binding")
+    print("R6_RESUME_STAGE=ARCHIVE_READBACK",flush=True)
     data=api.asset(t.DEST,RESUME_ASSET)
     need(len(data)==RESUME_SIZE and t.digest(data)==RESUME_SHA256,"resume actual bytes")
+    print("R6_RESUME_STAGE=ANONYMOUS_DENIAL",flush=True)
     t.anonymous_asset(t.DEST,RESUME_RELEASE,a)
+    print("R6_RESUME_STAGE=ARCHIVE_VALIDATION",flush=True)
     with t.safe_zip(data) as z:
         prior=json.loads(z.read("state.json").decode("utf-8-sig"),object_pairs_hook=t.unique_object)
+        print("R6_RESUME_STAGE=ORIGINAL_INPUT_OPERATOR",flush=True)
         binding=load(ROOT/"input-binding.json")
         need(prior["input_identity"]==binding["identity"] and prior["operator_hashes"]==binding["operator_hashes"],"resume original input/operator identity")
         for key in ("run_id","source_commit","status","sealed","verified_original_observations","pilot","hold_compatibility"):
+            print("R6_RESUME_STATE_FIELD="+key,flush=True)
             need(prior[key]==summary[key],"resume prior state mismatch")
+    print("R6_RESUME_STAGE=FINAL_ACL",flush=True)
     t.owner_only(api,t.DEST,False)
+    print("R6_RESUME_STAGE=LOCAL_RECEIPT",flush=True)
     (ROOT/"resume-receipt.zip").write_bytes(data)
     print("R6_PREVIOUS_CONFIDENTIAL_RECEIPT_ADMITTED=PASS",flush=True)
 

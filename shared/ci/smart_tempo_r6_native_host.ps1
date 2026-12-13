@@ -351,6 +351,28 @@ function Console-Text([uint32]$id){
  if($texts.Count -ne 1){throw 'Full native console export unavailable'}
  return [string]$texts[0]
 }
+# The original x64 host has emitted a full Worker Stats record and all
+# Final Output lines without leaving a results dialog visible. Establish
+# terminality from independent real observations, never a timeout alone.
+function Get-ConsoleTerminalProof([uint32]$id,[string[]]$inputs){
+ $main=@(Windows $id '^foobar2000 v2\.26\.1(?: x64)?$')
+ $consoleWindow=Find-Console $id 1
+ $visible=@([R6NativeWindow]::Windows($id))
+ if($main.Count -ne 1 -or $consoleWindow -eq [IntPtr]::Zero -or $visible.Count -ne 2 -or
+    $main[0] -eq $consoleWindow -or -not [R6NativeWindow]::IsWindowEnabled($main[0]) -or
+    -not [R6NativeWindow]::IsWindowEnabled($consoleWindow)){return $null}
+ $text=Console-Text $id
+ $events=[regex]::Matches($text,'(?m)^foo_smart_tempo: \[([^\]\r\n]+)\] Final Output: [^\r\n]+')
+ $stats=[regex]::Matches($text,'(?m)^foo_smart_tempo: \[Worker Stats\] tracks=([1-9][0-9]*) [^\r\n]+')
+ if($events.Count -ne $inputs.Count -or $stats.Count -ne 1 -or
+    $stats[0].Groups[1].Value -cne ([string]$inputs.Count) -or
+    $stats[0].Index -le $events[$events.Count-1].Index){return $null}
+ $expected=@($inputs|ForEach-Object{[IO.Path]::GetFileName($_)}|Sort-Object -CaseSensitive)
+ $actual=@($events|ForEach-Object{$_.Groups[1].Value}|Sort-Object -CaseSensitive)
+ if(@($expected|Sort-Object -Unique).Count -ne $inputs.Count -or
+    ($expected|ConvertTo-Json -Compress) -cne ($actual|ConvertTo-Json -Compress)){return $null}
+ return [ordered]@{console=$text;worker_count=$inputs.Count;labels=$actual;main_enabled=$true;visible_windows=2}
+}
 if($Mode -eq 'Prepare'){
  if(@(Get-Process foobar2000 -ErrorAction SilentlyContinue).Count -ne 0){throw 'Unrelated or stale foobar process'}
  if(Test-Path -LiteralPath $target){throw 'Existing disposable session host refused'}
@@ -432,11 +454,22 @@ try{
  $deadline=[DateTime]::UtcNow.AddMinutes(7)
  $completed=$false
  $errorObserved=$false
+ $terminalMode='none'
+ $stableProof=$null
+ $stableSince=[DateTime]::MinValue
+ $lastTerminalProbe=[DateTime]::MinValue
+ $unexpectedResultTitle=$false
+ $observedTitles=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
  do{
   $proc.Refresh()
   if($proc.HasExited){throw 'Original host exited during analysis'}
   # Original 2.1.0 uses a dynamic count/duration suffix on the terminal dialog.
   $resultTitlePattern='^Smart Tempo Analysis Results(?: - Scanned ([1-9][0-9]*) tracks? in [0-9]{2}:[0-5][0-9]:[0-5][0-9])?$'
+  foreach($window in [R6NativeWindow]::Windows($proc.Id)){
+   $title=[R6NativeWindow]::Title($window)
+   if($observedTitles.Count -lt 64){$null=$observedTitles.Add($title)}
+   if($title -match 'Smart Tempo Analysis Results' -and $title -cnotmatch $resultTitlePattern){$unexpectedResultTitle=$true}
+  }
   $results=@(Windows $proc.Id $resultTitlePattern)
   if($results.Count -gt 1){throw 'Ambiguous result dialog'}
   if($results.Count -eq 1){
@@ -449,6 +482,7 @@ try{
    if($cancel.Count -ne 1 -or $update.Count -ne 1){throw 'Original result no-write controls not identified'}
    if(-not [R6NativeWindow]::Click($cancel[0])){throw 'Cancel-only result action failed'}
    $completed=$true
+   $terminalMode='cancelled_result_dialog'
    break
   }
   if($Negative){
@@ -462,9 +496,28 @@ try{
    }
    if($errorObserved){break}
   }
+  if(-not $Negative -and $Architecture -eq 'x64' -and -not $unexpectedResultTitle -and
+     ([DateTime]::UtcNow-$lastTerminalProbe).TotalSeconds -ge 2){
+   $lastTerminalProbe=[DateTime]::UtcNow
+   $proof=Get-ConsoleTerminalProof $proc.Id $files
+   if($null -eq $proof){$stableProof=$null;$stableSince=[DateTime]::MinValue}
+   elseif($null -eq $stableProof -or $proof.console -cne $stableProof.console){
+    $stableProof=$proof
+    $stableSince=[DateTime]::UtcNow
+   }elseif(([DateTime]::UtcNow-$stableSince).TotalSeconds -ge 6){
+    $completed=$true
+    $terminalMode='stable_original_worker_terminal_without_dialog'
+    break
+   }
+  }
   Start-Sleep -Milliseconds 500
  }while([DateTime]::UtcNow -lt $deadline)
  $console=Console-Text $proc.Id
+ if($terminalMode -eq 'stable_original_worker_terminal_without_dialog'){
+  $proof=Get-ConsoleTerminalProof $proc.Id $files
+  if($null -eq $proof -or $proof.console -cne $stableProof.console -or $console -cne $stableProof.console){throw 'Original worker terminal proof changed'}
+ }
+ Save-Json ([ordered]@{mode=$terminalMode;observed_titles=@($observedTitles|Sort-Object);unexpected_result_title=$unexpectedResultTitle;stable_worker_proof=($terminalMode -eq 'stable_original_worker_terminal_without_dialog');worker_count=if($terminalMode -eq 'stable_original_worker_terminal_without_dialog'){$stableProof.worker_count}else{0}}) (Join-Path $Evidence 'terminal-proof.json')
  [IO.File]::WriteAllText((Join-Path $Evidence 'console.log'),$console,[Text.UTF8Encoding]::new($false))
  $count=[regex]::Matches($console,'(?m)^foo_smart_tempo: \[[^\]\r\n]+\] Final Output: ').Count
  if($Negative){

@@ -233,7 +233,16 @@ def restore_sealed_shard(shard,path,fixtures,state,settings,styles):
                     seal=session.joinpath(*rel.parts[1:])
                     seal.parent.mkdir(parents=True,exist_ok=True)
                     seal.write_bytes(payload)
-            need((session/"bulk-final.json").read_bytes()==read("sealed/bulk-final.json"),"resume seal readback")
+            # Original bulk_session.inventory(sealed=True) requires exactly
+            # these three immutable files and an unused empty logs directory.
+            # The prior return ZIP included files only, not empty directories.
+            need({p.name for p in session.iterdir()}=={"pre.json","bulk-console.log","bulk-final.json"} and
+                 all(p.is_file() and not p.is_symlink() for p in session.iterdir()),"resume exact archived seal file inventory")
+            (session/"logs").mkdir(exist_ok=False)
+            need(not any((session/"logs").iterdir()) and not (session/"logs").is_symlink(),"resume empty original bulk log directory")
+            for filename in ("pre.json","bulk-console.log","bulk-final.json"):
+                need((session/filename).read_bytes()==read("sealed/"+filename),"resume seal readback")
+            print("R6_RESUME_EMPTY_BULK_LOG_DIRECTORY_RESTORED=PASS",flush=True)
         # Never rewrite absolute paths, hashes or any previous auditor seal.
         # The unchanged comparator must accept the restored pair as-is.
         report=OUT/(name+"-report.json")

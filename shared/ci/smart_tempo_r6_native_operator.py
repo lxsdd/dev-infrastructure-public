@@ -496,10 +496,68 @@ def inspect_original_audit_contract(state, prior_run):
     dump(OUT/"state.json",state)
     print("R6_ORIGINAL_AUDIT_CONTRACT_INSPECTED=PASS",flush=True)
 
+def inspect_resume_inventory(state,request):
+    # Read-only exact original source and authenticated prior session inventory.
+    # No fresh host, no archived source modification, no public content.
+    import ast
+    need(request.get("resume_inventory_inspection")==49125007874 and
+         request.get("resume_run_id")==RESUME_RUN,"resume inspection pin")
+    binding=load(ROOT/"input-binding.json")
+    original_root=ROOT/"operator"
+    before=tree_inventory(original_root)
+    data=(ROOT/"resume-receipt.zip").read_bytes()
+    need(t.digest(data)==RESUME_SHA256,"resume archive drift")
+    witnesses=[]
+    for path in sorted(original_root.rglob("*.py")):
+        raw=path.read_bytes()
+        if len(raw)>1_000_000 or b"unexpected or mixed session inventory" not in raw:
+            continue
+        source=raw.decode("utf-8-sig")
+        tree=ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                continue
+            excerpt=ast.get_source_segment(source,node) or ""
+            if "unexpected or mixed session inventory" not in excerpt:
+                continue
+            used={n.id for n in ast.walk(node) if isinstance(n,ast.Name)}
+            definitions=[]
+            for n in tree.body:
+                if isinstance(n,(ast.Assign,ast.AnnAssign)):
+                    targets=n.targets if isinstance(n,ast.Assign) else [n.target]
+                    if any(isinstance(v,ast.Name) and v.id in used for v in targets):
+                        definitions.append(ast.get_source_segment(source,n) or "")
+            need(len(excerpt)<=8500 and sum(map(len,definitions))<=3000,"inventory source excerpt bounds")
+            witnesses.append({"path":path.relative_to(original_root).as_posix(),
+                "sha256":t.digest(raw),"function":node.name,
+                "excerpt":excerpt,"referenced_definitions":definitions})
+    need(0<len(witnesses)<=3,"inventory refusal source not bounded")
+    with t.safe_zip(data) as z:
+        inventories={}
+        for arch in ("x86","x64"):
+            prefix="shard-00/"+arch+"/sealed/"
+            items=[{"name":i.filename[len(prefix):],"size":i.file_size}
+                   for i in z.infolist() if i.filename.startswith(prefix)]
+            need(0<len(items)<=100,"prior seal inventory bounds")
+            inventories[arch]=items
+    report={"scope":"read-only archived comparator inventory contract and actual prior seal file inventory",
+            "prior_native_run_id":49125007874,"prior_receipt_sha256":RESUME_SHA256,
+            "witnesses":witnesses,"sealed_file_inventory":inventories}
+    need(len(json.dumps(report,ensure_ascii=False))<=16000,"inventory inspection receipt bounds")
+    need(tree_inventory(original_root)==before,"original operator drift")
+    dump(OUT/"inventory-contract.json",report)
+    state.update(status="RESUME_INVENTORY_CONTRACT_READ_ONLY",inventory_contract=report)
+    dump(OUT/"state.json",state)
+    print("R6_RESUME_INVENTORY_CONTRACT_INSPECTED=PASS",flush=True)
+
 def execute():
     need(not any(os.environ.get(k) for k in ("ST_R6_VAULT_TOKEN","ST_R6_SPEC","ST_R6_RETURN_TOKEN","GH_TOKEN","GITHUB_TOKEN")),"secret present during native execution")
     state=load(OUT/"state.json")
     request=load(HERE.parents[1]/"qa"/"smart-tempo-210-reference-request.json")
+    if "resume_inventory_inspection" in request:
+        need("audit_contract_run_id" not in request and "diagnostic_run_id" not in request,"conflicting inventory inspection marker")
+        inspect_resume_inventory(state,request)
+        return
     if "audit_contract_run_id" in request:
         need("diagnostic_run_id" not in request,"conflicting audit marker")
         inspect_original_audit_contract(state,request["audit_contract_run_id"])
@@ -657,6 +715,9 @@ def deliver():
         summary["hold_compatibility"]=state["hold_compatibility"]
     if state.get("resume"):
         summary["resume"]=state["resume"]
+    if state.get("inventory_contract"):
+        summary["scope"]="private read-only original comparator inventory inspection; not native reference"
+        summary["inventory_contract"]=state["inventory_contract"]
     if state.get("audit_contract"):
         summary["scope"]="private read-only original R6 parser contract inspection; not native reference"
         summary["audit_contract"]=state["audit_contract"]

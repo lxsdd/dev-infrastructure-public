@@ -54,7 +54,8 @@ def command(args, log, cwd=None, timeout=600):
     with log.open("ab") as f:
         p = subprocess.run([str(x) for x in args],cwd=cwd,env=child_env(),
                            stdout=f,stderr=subprocess.STDOUT,timeout=timeout,check=False)
-    need(p.returncode==0,"actual subprocess failed: "+log.name)
+    log_id=log.relative_to(OUT).as_posix() if log.is_relative_to(OUT) else log.name
+    need(p.returncode==0,"actual subprocess failed: "+log_id)
 def intake():
     need(not ROOT.exists(),"existing runner-local execution")
     ROOT.mkdir()
@@ -260,8 +261,10 @@ def execute():
         # This executes without credentials. Keep concise diagnostic text and
         # command log tails only in the authenticated draft receipt.
         trace=traceback.format_exc()
-        match=re.search(r"actual subprocess failed: ([A-Za-z0-9.-]+\.log)",str(exc))
-        logs=[p for p in OUT.rglob("*.log") if match and p.name==match.group(1)]
+        match=re.search(r"actual subprocess failed: ([A-Za-z0-9_./-]+\.log)",str(exc))
+        logs=[p for p in sorted(OUT.rglob("*.log")) if match and
+              (p.relative_to(OUT).as_posix()==match.group(1) or p.name==match.group(1))]
+        logs.sort(key=lambda p: p.stat().st_size>0)
         state["failure_diagnosis"]={"traceback":trace[-5000:],
             "command_log_tails":{p.relative_to(OUT).as_posix():p.read_text(encoding="utf-8-sig",errors="replace")[-3500:] for p in logs[-2:]}}
         # Include only owned-host UI diagnostics in the protected receipt.
@@ -367,12 +370,17 @@ def diagnose():
             # command log in the private draft metadata, not the public logs.
             trace=err[-5000:]
             logs=[n for n in names if n.endswith(".log") and not n.endswith("console.log") and not n.endswith("bulk-console.log")]
-            match=re.search(r"actual subprocess failed: ([A-Za-z0-9.-]+\.log)",err)
-            selected=[n for n in logs if match and pathlib.PurePosixPath(n).name==match.group(1)]
+            match=re.search(r"actual subprocess failed: ([A-Za-z0-9_./-]+\.log)",err)
+            selected=[n for n in logs if match and
+                      (n==match.group(1) or pathlib.PurePosixPath(n).name==match.group(1))]
             if not selected:
-                selected=logs[-2:]
-            tails={n:z.read(n).decode("utf-8-sig",errors="replace")[-3500:] for n in selected[-2:]}
-            diag={"run_id":previous,"traceback":trace,"command_log_tails":tails,"evidence_sha256":t.digest(data)}
+                selected=logs
+            # Historical receipts identified a basename only. Prefer nonempty
+            # actual command logs and retain the full relative session path.
+            selected=sorted(selected,key=lambda n:(z.getinfo(n).file_size>0,n))
+            tails={n:z.read(n).decode("utf-8-sig",errors="replace")[-3500:] for n in selected[-3:]}
+            diag=dict(summary.get("failure_diagnosis",{}))
+            diag.update(run_id=previous,traceback=trace,command_log_tails=tails,evidence_sha256=t.digest(data))
         summary["failure_diagnosis"]=diag
         body=heading+"\n"+json.dumps(summary,sort_keys=True,indent=2)
         updated=api.json(t.release_path(t.DEST,r["id"]),"--method","PATCH","-f","body="+body)

@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: lxsdd/lightcadence
-          ref: a025d91c32a351d304cdc031d57552c96c3bc408
+          ref: 2b9e851417774be2125ba5841abcb045e0956eac
           path: product
           persist-credentials: false
       - name: Admit exact source, tree and original packager
@@ -121,6 +121,27 @@ jobs:
           test "$(docker network inspect --format '{{.Internal}}' "$network")" = true
           stage="$HOME/lightcadence-delivery-$GITHUB_RUN_ID/extracted"
           docker run --rm --network "$network" --cap-drop ALL --entrypoint python -e PYTHONPATH=/src -v "$PWD:/src:ro" -v "$stage/custom_components:/src/custom_components:ro" -v "$stage/engine:/src/engine:ro" "$image" /src/tests/ha_runtime.py
+      - name: Original installed-version HA 2026.12.2 against actual extracted integration and engine
+        working-directory: product
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/home-assistant/home-assistant:2026.12.2"
+          docker pull --platform linux/amd64 "$ref"
+          image="$(docker image inspect --format '{{.Id}}' "$ref")"
+          docker image inspect --format '{{json .RepoDigests}}' "$ref"
+          echo "HA_2026_12_2_RESOLVED_IMAGE=$image"
+          if [ "$image" = "sha256:ea981d825de73513d5494fdd4e898ccfdea90532c4d0dff6963b3d095c9d76d4" ]; then
+            echo HA_2026_12_2_PREVIOUS_OWNER_IMAGE_ID_MATCH
+          else
+            echo HA_2026_12_2_VERSION_COMPARISON_ONLY_OWNER_IMAGE_ID_DIFFERS
+            exit 1
+          fi
+          network="lightcadence-delivery-ha-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker network create --internal "$network"
+          trap 'docker network rm "$network" >/dev/null' EXIT
+          test "$(docker network inspect --format '{{.Internal}}' "$network")" = true
+          stage="$HOME/lightcadence-delivery-$GITHUB_RUN_ID/extracted"
+          docker run --rm --network "$network" --cap-drop ALL --entrypoint python -e PYTHONPATH=/src -e LIGHTCADENCE_TEST_HA_TARGET=2026.12.2 -v "$PWD:/src:ro" -v "$stage/custom_components:/src/custom_components:ro" -v "$stage/engine:/src/engine:ro" "$image" /src/tests/ha_runtime.py
       - name: Seal actual archive qualification receipt
         working-directory: product
         run: |

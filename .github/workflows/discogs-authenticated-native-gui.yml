@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lxsdd/foo_discogger
-          ref: 294fc8e2f5671e859b051c87c048e898c22b72d0
+          ref: 289e720a401815df82c42ae7c4dc3c4dbf7a3b87
           path: discogger
           persist-credentials: false
       - name: Checkout immutable Metadata Isolation candidate
@@ -85,7 +85,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((& git -C discogger rev-parse HEAD).Trim() -cne '294fc8e2f5671e859b051c87c048e898c22b72d0'){throw 'Discogger source drift'}
+          if((& git -C discogger rev-parse HEAD).Trim() -cne '289e720a401815df82c42ae7c4dc3c4dbf7a3b87'){throw 'Discogger source drift'}
           if((& git -C metadata rev-parse HEAD).Trim() -cne 'a027ef885c803a1b1216c62c8a4d6190a19cd833'){throw 'Metadata Isolation source drift'}
       - name: Check Discogger source contracts in product checkout
         shell: pwsh
@@ -99,6 +99,8 @@ jobs:
           & python scripts/verify-public-artifact-hold.py
           if($LASTEXITCODE -ne 0){throw 'Metadata Isolation public artifact gate regression'}
           Write-Host 'PROTECTED_NATIVE_GUI_SOURCE_PINS=PASS'
+      - name: Instrument only the disposable source tree
+        run: python scripts/stage_discogger_metrics.py discogger
       - name: Stage verified Discogger dependencies and build Win32/x64 QA-only DLLs
         shell: pwsh
         working-directory: discogger
@@ -146,6 +148,7 @@ jobs:
           architecture: x64
           component-dll: ${{ runner.temp }}/discogger-sdk-probe/foobar2000/foo_discogger/x64/Release/foo_discogger.dll
       - name: Authenticated native Win32 GUI, search and isolated physical safety
+        id: liveWin32
         shell: pwsh
         working-directory: discogger
         env:
@@ -158,6 +161,7 @@ jobs:
           ./scripts/host-discogger-gui.ps1 -Architecture Win32 -AuthorizedLive -ComponentDll "$env:RUNNER_TEMP/discogger-sdk-probe/foobar2000/foo_discogger/Win32/Release/foo_discogger.dll" -CompanionMetadataIsolationDll ../metadata/build/foo_metadata_isolation.dll
           if($LASTEXITCODE -ne 0){throw 'Win32 authenticated native GUI did not pass'}
       - name: Authenticated native x64 GUI, search and isolated physical safety
+        id: livex64
         shell: pwsh
         working-directory: discogger
         env:
@@ -169,5 +173,12 @@ jobs:
           $ErrorActionPreference='Stop'
           ./scripts/host-discogger-gui.ps1 -Architecture x64 -AuthorizedLive -ComponentDll "$env:RUNNER_TEMP/discogger-sdk-probe/foobar2000/foo_discogger/x64/Release/foo_discogger.dll" -CompanionMetadataIsolationDll ../metadata/build/x64/foo_metadata_isolation.dll
           if($LASTEXITCODE -ne 0){throw 'x64 authenticated native GUI did not pass'}
+      - name: Require live cache and artwork evidence from both architectures
+        shell: pwsh
+        env:
+          WIN_RESULT: ${{ steps.liveWin32.outputs.covers }}
+          X64_RESULT: ${{ steps.livex64.outputs.covers }}
+        run: |
+          if($env:WIN_RESULT -cne 'pass' -or $env:X64_RESULT -cne 'pass'){throw 'Missing live cover or cache evidence'}
       # No credential-bearing checkout after secrets, no caches, artifacts,
       # component upload, user library, token/config persistence or release.

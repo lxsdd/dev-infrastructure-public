@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "lxsdd/foo_discogger"
-PRODUCT_BRANCH = "chat/discogger-release-parser-20261103"
+PRODUCT_BRANCH = "chat/discogger-product-development"
 REQUIRED = {"portable-core", "windows-baseline", "windows-native-unit (x86)",
             "windows-native-unit (x64)", "official-sdk-probe"}
 WORKFLOWS = [
@@ -49,6 +49,15 @@ def _read_json(path):
         return json.loads(raw)
     except (HTTPError, URLError, ValueError) as exc:
         raise PromotionError("public source CI evidence unavailable") from None
+
+
+def verify_product_pr(sha, get_json=_read_json):
+    pr = get_json("pulls/27")
+    head = pr.get("head") or {}
+    if (pr.get("number") != 27 or pr.get("state") != "open" or
+            (head.get("repo") or {}).get("full_name") != REPO or
+            head.get("ref") != PRODUCT_BRANCH or head.get("sha") != sha):
+        raise PromotionError("expected open product PR 27 at the reviewed source pin")
 
 
 def verify_source_qualification(sha, run_id, get_json=_read_json):
@@ -132,7 +141,7 @@ def read_target(root):
     path = root / "contracts/discogger-reviewed-native-source.json"
     target = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(target, dict) or target.get("schema_version") != 1 or
-        target.get("source_repository") != REPO or target.get("source_pr") != 26 or
+        target.get("source_repository") != REPO or target.get("source_pr") != 27 or
         target.get("source_branch") != PRODUCT_BRANCH or
         not SHA.fullmatch(target.get("source_sha", "")) or
         type(target.get("qualified_push_run_id")) is not int or
@@ -160,6 +169,7 @@ def main(argv=None):
             raise PromotionError("refuse implicit write; explicit reviewed new SHA and CI required")
         new_sha = args.qualified_sha if explicit else target["source_sha"]
         run_id = args.qualified_run if explicit else target["qualified_push_run_id"]
+        verify_product_pr(new_sha)
         evidence = verify_source_qualification(new_sha, run_id)
         old, changes = prepare(root, new_sha)
         if old != target["source_sha"]:
@@ -167,6 +177,7 @@ def main(argv=None):
         if args.apply:
             for path, data in changes:
                 path.write_text(data, encoding="utf-8")
+            target["source_ci"] = f"EXACT_SHA_NATIVE_WIN32_X64_HOST_PASS_{run_id}"
             target["source_sha"] = new_sha
             target["qualified_push_run_id"] = run_id
             target["protected_native_oauth"] = "PENDING_PROTECTED_MAIN_ONLY"

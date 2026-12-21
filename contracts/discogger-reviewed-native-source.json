@@ -3,9 +3,9 @@
   "source_repository": "lxsdd/foo_discogger",
   "source_pr": 27,
   "source_branch": "chat/discogger-product-development",
-  "source_sha": "294fc8e2f5671e859b051c87c048e898c22b72d0",
-  "qualified_push_run_id": 50813904759,
-  "source_ci": "EXACT_SHA_NATIVE_WIN32_X64_HOST_PASS_50813904759",
+  "source_sha": "289e720a401815df82c42ae7c4dc3c4dbf7a3b87",
+  "qualified_push_run_id": 50834148052,
+  "source_ci": "EXACT_SHA_NATIVE_WIN32_X64_HOST_PASS_50834148052",
   "protected_native_oauth": "PENDING_PROTECTED_MAIN_ONLY",
   "required_releases": [
     "38012673",

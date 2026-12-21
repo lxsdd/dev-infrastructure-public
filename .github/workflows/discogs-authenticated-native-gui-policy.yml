@@ -3,6 +3,9 @@ name: Discogger protected GUI workflow policy (no secrets)
 on:
   pull_request:
     paths:
+      - scripts/promote_protected_discogger_pin.py
+      - tests/test_promote_protected_discogger_pin.py
+      - contracts/discogger-reviewed-native-source.json
       - '.github/workflows/discogs-authenticated-native-gui.yml'
       - '.github/workflows/discogs-authenticated-native-gui-policy.yml'
 
@@ -53,7 +56,7 @@ jobs:
           assert "pull_request_target:" not in src
           assert "DISCOGS_OAUTH_CONSUMER_SECRET:" in src
           assert "DISCOGS_OAUTH_TOKEN_SECRET:" in src
-          assert src.count("117718ef138fcbe7391c0d4efa177aaa499b2fb9") == 2
+          assert src.count("294fc8e2f5671e859b051c87c048e898c22b72d0") == 2
           assert "a027ef885c803a1b1216c62c8a4d6190a19cd833" in src
           assert src.count("secrets.DISCOGS_OAUTH_CONSUMER_KEY") == 2
           assert src.count("secrets.DISCOGS_OAUTH_CONSUMER_SECRET") == 2
@@ -71,7 +74,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lxsdd/foo_discogger
-          ref: 117718ef138fcbe7391c0d4efa177aaa499b2fb9
+          ref: 294fc8e2f5671e859b051c87c048e898c22b72d0
           persist-credentials: false
       - name: Checkout pinned foobar SDK template
         uses: actions/checkout@v4
@@ -108,7 +111,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((& git rev-parse HEAD).Trim() -cne '117718ef138fcbe7391c0d4efa177aaa499b2fb9'){throw 'Reviewed source SHA mismatch'}
+          if((& git rev-parse HEAD).Trim() -cne '294fc8e2f5671e859b051c87c048e898c22b72d0'){throw 'Reviewed source SHA mismatch'}
           & python tests/source_contracts.py
           if($LASTEXITCODE -ne 0){throw 'Runner-only OAuth source contract failed'}
       - name: Build actual Win32/x64 Discogger with test-only OAuth path

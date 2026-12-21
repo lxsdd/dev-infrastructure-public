@@ -47,6 +47,17 @@ def checked(data):
 
 
 class CIProof(unittest.TestCase):
+    def test_exact_product_pr(self):
+        head = dict(repo=dict(full_name=pin.REPO), ref=pin.PRODUCT_BRANCH, sha=SHA)
+        pr = dict(number=27, state="open", head=head)
+        pin.verify_product_pr(SHA, {"pulls/27": pr}.__getitem__)
+        for bad in (dict(pr, number=26), dict(pr, state="closed"),
+                    dict(pr, head=dict(head, ref="other")), dict(pr, head=dict(head, sha=OLD)),
+                    dict(pr, head=dict(head, repo=dict(full_name="fork/repo")))):
+            with self.assertRaises(pin.PromotionError):
+                pin.verify_product_pr(SHA, lambda path: bad)
+
+
     def test_push_success_not_pr_only(self):
         self.assertEqual(checked(snapshot())["product_sha"], SHA)
 

@@ -81,5 +81,61 @@ anchor = "        # This query is a known exact public release;"
 ps = replace(ps, anchor, before + anchor)
 anchor = '        Write-Host "DISCOGGER_AUTHENTICATED_EMPTY_RESULT_$Architecture=PASS"'
 ps = replace(ps, anchor, anchor + after)
+# Record attempts through native worker completion. The subsequent independent
+# API control cohort and image requests are deliberately outside this interval.
+telemetry = source / "tests/runner-live-search-telemetry.h"
+counters = replace(read(telemetry), "#include <atomic>", """#include <atomic>
+#include <chrono>
+namespace discogger_live_search_qa {
+inline std::atomic<unsigned> api_attempts{0};
+inline std::atomic<bool> timing_active{false};
+inline std::chrono::steady_clock::time_point started;
+inline long long worker_us = 0;
+inline void start_clock() {
+    api_attempts.store(0);
+    worker_us = 0;
+    started = std::chrono::steady_clock::now();
+    timing_active.store(true);
+}
+inline void stop_clock() {
+    if (timing_active.exchange(false))
+        worker_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+}
+}""")
+fetcher = source / "fetcher.cpp"
+fetch = read(fetcher)
+anchor = 'f = request->run_ex(clean_url.get_ptr(), p_abort);'
+assert fetch.count(anchor) == 2
+fetch = fetch.replace(anchor, """if (use_api && discogger_live_search_qa::timing_active.load())
+                    ++discogger_live_search_qa::api_attempts;
+                """ + anchor, 1)
+ui = source / "find_release_dialog.cpp"
+tasks = source / "tasks.cpp"
+def inject(path, name, call):
+    anchor = 'discogger_live_search_qa::' + name + '.fetch_add(1);'
+    return replace(read(path), anchor, 'discogger_live_search_qa::' + call + '();\n    ' + anchor)
+
+anchor = '        << "WORKER_SUCCESS="'
+cpp = replace(cpp, anchor, r'''        << "WORKER_US=" << discogger_live_search_qa::worker_us << '\n'
+        << "API_GETS=" << discogger_live_search_qa::api_attempts.load() << '\n'
+''' + anchor)
+ps = replace(ps, "'WORKER_STARTED','WORKER_ADVANCED','WORKER_SUCCESS'", "'WORKER_US','API_GETS','WORKER_STARTED','WORKER_ADVANCED','WORKER_SUCCESS'")
+click = '[DiscoggerWindowTest]::ClickButton($searchButton)'
+assert ps.count(click) == 2
+ps = ps.replace(click, '$firstUs=Measure-FirstRow $searchButton $releaseTree')
+for marker, values in [('GUI_SEARCH', 'counts'), ('NATIVE_QUERY', 'matrixCounts')]:
+    anchor = 'Write-Host "DISCOGGER_AUTHENTICATED_' + marker + '_'
+    indent = ' ' * (8 if values == 'counts' else 12)
+    lines = [
+        '$queryIndex++',
+        'if($'+values+"['WORKER_US'] -le 0 -or !$"+values+".ContainsKey('API_GETS')){throw 'Missing native time'}",
+        'Write-Host ("R98_SEARCH {0} case={1} first_us={2} worker_us={3} api={4}" -f $Architecture,$queryIndex,$firstUs,$'+values+"['WORKER_US'],$"+values+"['API_GETS'])",
+        anchor,
+    ]
+    ps = replace(ps, anchor, ('\n'+indent).join(lines))
+for path, text in [(telemetry, counters), (fetcher, fetch), (ui, inject(ui, "button", "start_clock")),
+                   (tasks, inject(tasks, "worker_success", "stop_clock"))]:
+    path.write_bytes(text.encode("utf-8"))
 for path, text in [(header, h), (probe, cpp), (host, ps)]:
     path.write_bytes(text.encode("utf-8"))

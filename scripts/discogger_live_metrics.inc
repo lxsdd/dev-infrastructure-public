@@ -46,14 +46,22 @@ static void live_cover_metrics(std::ostream& report) {
     struct guard_t { ULONG_PTR t; ~guard_t(){ Gdiplus::GdiplusShutdown(t); } } guard{token};
     for (unsigned long id : {38012673ul,37332711ul,36397609ul,36819730ul,35534398ul}) {
         unsigned stage = 0;
+        using clock_t98 = std::chrono::steady_clock;
+        const auto elapsed_us = [](clock_t98::time_point start) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(clock_t98::now() - start).count();
+        };
         try {
             const auto key = encode_mr(0, id);
+            const auto t_DETAIL = clock_t98::now();
             auto rel = discogs_interface->get_release(key, status, abort, false, true);
             if (!rel || !rel->loaded || !rel->id.equals(std::to_string(id).c_str())) throw 1;
+            report << "DETAIL_US_" << id << "=" << elapsed_us(t_DETAIL) << '\n';
             ++loaded;
             stage = 1;
+            const auto t_REPEAT = clock_t98::now();
             auto again = discogs_interface->get_release(key, status, abort, false, true);
             if (again != rel || !again->loaded) throw 2;
+            report << "REPEAT_US_" << id << "=" << elapsed_us(t_REPEAT) << '\n';
             ++warm;
             stage = 2;
             if (!rel->images.get_count() || !rel->images[0]) throw 3;
@@ -65,8 +73,10 @@ static void live_cover_metrics(std::ostream& report) {
             MemoryBlock image;
             if (discogs_interface->get_thumbnail_from_cache(rel,false,0,image,status,abort)) ++first_hits;
             // Independent fetch, even on a hit. Never send OAuth to the image CDN.
+            const auto t_FETCH = clock_t98::now();
             discogs_interface->fetcher->fetch_url(url,"",image,abort,false);
             if (!image.get_size()) throw 5;
+            report << "FETCH_US_" << id << "=" << elapsed_us(t_FETCH) << '\n';
             ++downloaded;
             stage = 4;
             if (!ol::create_offline_subpage_folder(rel->id, art_src::alb, pfc_infinite,
@@ -85,15 +95,19 @@ static void live_cover_metrics(std::ostream& report) {
                 return live_icon_pixels(pair.first.first, 0) && live_icon_pixels(pair.second.first, 48);
             };
             stage = 5;
+            const auto t_RENDER = clock_t98::now();
             if (!draw(image)) throw 8;
+            report << "RENDER_US_" << id << "=" << elapsed_us(t_RENDER) << '\n';
             ++rendered;
             stage = 6;
+            const auto t_CACHED = clock_t98::now();
             MemoryBlock cached;
             if (!discogs_interface->get_thumbnail_from_cache(rel,false,0,cached,status,abort) ||
                 cached.get_size() != image.get_size() ||
                 memcmp(image.get_ptr(),cached.get_ptr(),image.get_size())) throw 9;
             stage = 7;
             if (!draw(cached)) throw 10;
+            report << "CACHED_US_" << id << "=" << elapsed_us(t_CACHED) << '\n';
             ++disk;
             stage = 8;
         } catch (...) { /* numeric stage only */ }
